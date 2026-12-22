@@ -388,7 +388,9 @@
 
   /**
    * A string that changes only when something the panel renders changes: items, sessions, pins,
-   * scope and context, error. Ignores rev, lastIndexedAt and indexing (footer/header only).
+   * scope and context, error. Ignores rev and lastIndexedAt (footer/header only). Indexing counts
+   * only while the list is empty, where it picks skeleton vs empty state (see panelState); with
+   * items it only shows in the header/footer.
    */
   function viewSignature(res) {
     if (!res) return ''
@@ -397,6 +399,7 @@
     return JSON.stringify([
       res.scope || null,
       res.error || null,
+      (res.items || []).length === 0 ? !!res.indexing : null,
       ctx.worktreePath || null,
       ctx.worktreeName || null,
       ctx.repoName || null,

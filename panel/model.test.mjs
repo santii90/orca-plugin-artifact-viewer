@@ -370,7 +370,7 @@ test('syncStatus and plural', () => {
   assert.equal(M.plural(2, 'publish', 'publishes'), '2 publishes')
 })
 
-test('viewSignature ignores rev/indexing/lastIndexedAt but tracks what the panel shows', () => {
+test('viewSignature ignores rev/lastIndexedAt (and indexing with items) but tracks what the panel shows', () => {
   const base = M.viewSignature(fx)
   const clone = () => JSON.parse(JSON.stringify(fx))
   const noise = clone()
@@ -387,4 +387,23 @@ test('viewSignature ignores rev/indexing/lastIndexedAt but tracks what the panel
   const added = clone(); added.items.push({ ...fx.items[0], key: 'claude:new' })
   for (const changed of [thumb, title, pins, sess, wt, added]) assert.notEqual(M.viewSignature(changed), base)
   assert.equal(M.viewSignature(null), '')
+})
+
+test('viewSignature tracks indexing only while the list is empty (skeleton vs empty state)', () => {
+  // First open of a repo with no artifacts: the list answers "indexing" (skeleton), then the scan
+  // ends with still no items. The signature must change, or app.js skips the re-render and the
+  // skeleton stays on screen.
+  const empty = { scope: 'repo', context: fx.context, pins: [], items: [], sessions: {}, rev: 1 }
+  const scanning = { ...empty, indexing: true }
+  const done = { ...empty, indexing: false, rev: 2 }
+  assert.equal(M.panelState({ data: scanning }).state, 'skeleton')
+  assert.equal(M.panelState({ data: done }).state, 'empty-index')
+  assert.notEqual(M.viewSignature(scanning), M.viewSignature(done))
+  assert.equal(M.viewSignature(done), M.viewSignature({ ...done, rev: 3, lastIndexedAt: 5 }))
+
+  // With items, indexing only affects the header/footer: keep skipping the re-render.
+  const clone = () => JSON.parse(JSON.stringify(fx))
+  const a = clone(); a.indexing = true
+  const b = clone(); b.indexing = false
+  assert.equal(M.viewSignature(a), M.viewSignature(b))
 })

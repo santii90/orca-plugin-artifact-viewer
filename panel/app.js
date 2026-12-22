@@ -7,6 +7,8 @@
   var VIEW_ORDER = ['list', 'cards', 'sessions']
   var VIEW_LABELS = { list: 'List', cards: 'Cards', sessions: 'Sessions' }
   var STORE = 'av.prefs'
+  // Scope + worktree pairs that already had a settled answer: rescans then keep the empty state.
+  var settled = M.createSettled()
 
   var state = {
     view: 'list',
@@ -178,7 +180,8 @@
         if (prevPath && prevPath !== res.context.worktreePath) state.selectedKey = null
         // The worker re-announces the list whenever any transcript grows; skip the full
         // re-render (and its visible blink) when nothing the panel shows has changed.
-        var sig = M.viewSignature(res)
+        settled.note(res)
+        var sig = M.viewSignature(res, settled.has(res))
         var same = state.data && !state.requestError && sig === state.dataSig
         state.data = res
         state.dataSig = sig
@@ -767,7 +770,7 @@
     var root = $('av-root')
     root.textContent = ''
 
-    var ps = M.panelState({ data: data, requestError: state.requestError, loading: state.loading, query: state.q, kind: state.kind, pinsOnly: state.pinsOnly })
+    var ps = M.panelState({ data: data, settled: settled.has(data), requestError: state.requestError, loading: state.loading, query: state.q, kind: state.kind, pinsOnly: state.pinsOnly })
     renderFooter(null)
     if (ps.state === 'skeleton') { root.appendChild(skeleton()); return }
     if (ps.state === 'error') {

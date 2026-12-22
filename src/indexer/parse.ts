@@ -7,6 +7,10 @@ export type PendingPublish = {
   inputTitle?: string
   description?: string
   hasUrl: boolean
+  /** Set for publishes made through the claude-artifacts MCP server (result is JSON text, not toolUseResult). */
+  mcp?: boolean
+  /** Set for a claude-artifacts get_artifact read: its result only names an artifact, it never lists one. */
+  titleOnly?: boolean
 }
 
 export type PendingVisual = {
@@ -66,19 +70,41 @@ export type FileState = {
   scratch: Record<string, string>
   events: Array<ClaudeEvent | VisualEvent>
   sessions: Record<string, SessionPart>
+  /** Item key -> newest title seen in a get_artifact result, with the result's time. Never lists an item. */
+  titles?: Record<string, TitleHint>
 }
+
+export type TitleHint = { title: string; at: number }
 
 export function newFileState(): FileState {
   return { size: 0, mtimeMs: 0, offset: 0, pending: {}, pendingVisuals: [], scratch: {}, events: [], sessions: {} }
 }
 
 /** Cheap substring prefilter (on raw line bytes) deciding whether a line is worth JSON.parse. */
-export const PREFILTER_NEEDLES = ['"name":"Artifact"', '::orca-visual', 'additionalWorkingDirectories', '"ai-title"', '"custom-title"']
+export const PREFILTER_NEEDLES = [
+  '"name":"Artifact"',
+  '"name":"mcp__claude-artifacts__publish_version"',
+  '"name":"mcp__claude-artifacts__publish_files"',
+  '"name":"mcp__claude-artifacts__edit_version"',
+  '"name":"mcp__claude-artifacts__get_artifact"',
+  '::orca-visual',
+  'additionalWorkingDirectories',
+  '"ai-title"',
+  '"custom-title"'
+]
+
+/** claude-artifacts MCP tools that create or update an artifact. */
+const MCP_PREFIX = 'mcp__claude-artifacts__'
+const MCP_PUBLISH_TOOLS = new Set(['publish_version', 'publish_files', 'edit_version'])
+
+export function isMcpPublishTool(name: unknown): boolean {
+  return typeof name === 'string' && name.startsWith(MCP_PREFIX) && MCP_PUBLISH_TOOLS.has(name.slice(MCP_PREFIX.length))
+}
 
 export function lineIsInteresting(buf: Buffer, state: FileState): boolean {
   for (const n of PREFILTER_NEEDLES) if (buf.includes(n)) return true
   // Tool results: only worth parsing when they answer a still-pending publish.
-  if (buf.includes('toolUseResult')) {
+  if (buf.includes('toolUseResult') || buf.includes('"tool_result"')) {
     for (const id of Object.keys(state.pending)) if (buf.includes(id)) return true
   }
   return false
@@ -94,6 +120,24 @@ function isObj(v: unknown): v is Obj {
 }
 function str(v: unknown): string | undefined {
   return typeof v === 'string' && v.length > 0 ? v : undefined
+}
+/** MCP tool results are text blocks; the publish result is one of them holding a JSON object with a url. */
+function mcpResult(...sources: unknown[]): Obj | undefined {
+  for (const src of sources) {
+    const blocks = typeof src === 'string' ? [{ type: 'text', text: src }] : Array.isArray(src) ? src : []
+    for (const b of blocks) {
+      if (!isObj(b) || b.type !== 'text' || typeof b.text !== 'string') continue
+      const t = b.text.trim()
+      if (!t.startsWith('{')) continue
+      try {
+        const o: unknown = JSON.parse(t)
+        if (isObj(o) && typeof o.url === 'string') return o
+      } catch {
+        // not JSON; try the next block
+      }
+    }
+  }
+  return undefined
 }
 function toMs(v: unknown): number | undefined {
   if (typeof v !== 'string') return undefined
@@ -231,6 +275,21 @@ export function applyLine(state: FileState, line: unknown, pos: number): void {
             }
           }
         }
+      } else if (c.type === 'tool_use' && c.name === `${MCP_PREFIX}get_artifact`) {
+        const id = str(c.id)
+        if (id) state.pending[id] = { sessionId, cwd, hasUrl: true, mcp: true, titleOnly: true }
+      } else if (c.type === 'tool_use' && isMcpPublishTool(c.name)) {
+        const input = isObj(c.input) ? c.input : {}
+        const id = str(c.id)
+        if (id) {
+          state.pending[id] = {
+            sessionId,
+            cwd,
+            inputTitle: str(input.title),
+            hasUrl: str(input.slug) !== undefined,
+            mcp: true
+          }
+        }
       } else if (c.type === 'text' && typeof c.text === 'string' && c.text.includes('::orca-visual')) {
         for (const d of parseDirectives(c.text)) {
           const pv: PendingVisual = { id: `${uuid}:${idx++}`, at, sessionId, cwd, file: d.file, title: d.title }
@@ -253,6 +312,36 @@ export function applyLine(state: FileState, line: unknown, pos: number): void {
       if (!pend) continue
       delete state.pending[id]
       if (c.is_error) continue
+      if (pend.mcp) {
+        const res = mcpResult(c.content, tur)
+        const url = res ? str(res.url) : undefined
+        const slug = url ? SLUG_RE.exec(url)?.[1] : undefined
+        if (!res || !url || !slug) continue
+        if (pend.titleOnly) {
+          const t = str(res.title)
+          if (t) {
+            const titles = (state.titles ??= {})
+            const k = `claude:${slug}`
+            const prev = titles[k]
+            if (!prev || at >= prev.at) titles[k] = { title: t, at }
+          }
+          continue
+        }
+        state.events.push({
+          kind: 'claude',
+          key: `claude:${slug}`,
+          id,
+          at,
+          sessionId: pend.sessionId,
+          cwd: pend.cwd || cwd,
+          action: pend.hasUrl ? 'update' : 'create',
+          version: str(res.version),
+          // Empty title: the merge keeps the item's earlier title.
+          title: pend.inputTitle ?? str(res.title) ?? '',
+          url
+        })
+        continue
+      }
       if (!isObj(tur)) continue
       const url = str(tur.url)
       const slug = url ? SLUG_RE.exec(url)?.[1] : undefined
@@ -270,7 +359,8 @@ export function applyLine(state: FileState, line: unknown, pos: number): void {
         cwd: pend.cwd || cwd,
         action: pend.hasUrl ? 'update' : 'create',
         version: str(tur.version),
-        title: str(tur.title) ?? pend.inputTitle ?? pend.description ?? slug,
+        // Empty title: the merge keeps the item's earlier title, else falls back to the slug.
+        title: str(tur.title) ?? pend.inputTitle ?? pend.description ?? '',
         description: pend.description,
         artifactType,
         url

@@ -6,7 +6,7 @@
 
 An [Orca](https://orca.dev) plugin that adds an **Artifacts** tab to the right sidebar. It lists what Claude made in the focused worktree's repo and opens each item in Orca's browser with one click:
 
-- **claude.ai Artifacts** published with Claude's Artifact tool (design canvases, dashboards, reports).
+- **claude.ai Artifacts** published with Claude's Artifact tool or the claude-artifacts MCP server (`publish_version`, `publish_files`, `edit_version`): design canvases, dashboards, reports.
 - **Orca chat visuals**, the inline HTML pages shown in Orca's native chat.
 
 Three views: **List** (grouped by date or session), **Cards** (preview per item, pinned rail) and **Sessions** (timeline per chat, with version history). Scope is the whole repo (all local worktrees) or just the focused worktree. Items can be pinned, copied and opened in the external browser.
@@ -25,7 +25,7 @@ Needs Orca 1.4.259 or newer. Updates from the community catalog are installed fr
 
 ## How it works
 
-A trusted worker (`src/worker.ts`) indexes Claude Code transcripts (`~/.claude/projects/**/*.jsonl`) incrementally and caches the index on disk (`%LOCALAPPDATA%\orca-artifacts` on Windows, `~/.cache/orca-artifacts` elsewhere). It reads only successful Artifact `publish` results and `::orca-visual` directives. Clicking an item opens it beside the current pane (`orca tab create --url … --worktree path:… --split right`) and brings it to the front; **Open in new tab** in the item's menu (Alt+Enter) opens a regular tab instead. Orca shows its purple "agent is using this page" glow on tabs opened through its CLI for about 20 s; plugins can't turn it off. The panel (`panel/`) is plain HTML/JS talking to the worker through `plugin.request`; `src/protocol.ts` and `src/types.ts` define the contract.
+A trusted worker (`src/worker.ts`) indexes Claude Code transcripts (`~/.claude/projects/**/*.jsonl`) incrementally and caches the index on disk (`%LOCALAPPDATA%\orca-artifacts` on Windows, `~/.cache/orca-artifacts` elsewhere). It reads only successful Artifact `publish` results, successful claude-artifacts MCP `publish_version` / `publish_files` / `edit_version` results (an MCP `get_artifact` result only supplies a title for an artifact that was published without one, it never adds an item), and `::orca-visual` directives. Clicking an item opens it beside the current pane (`orca tab create --url … --worktree path:… --split right`) and brings it to the front; **Open in new tab** in the item's menu (Alt+Enter) opens a regular tab instead. Orca shows its purple "agent is using this page" glow on tabs opened through its CLI for about 20 s; plugins can't turn it off. The panel (`panel/`) is plain HTML/JS talking to the worker through `plugin.request`; `src/protocol.ts` and `src/types.ts` define the contract.
 
 Access requested: read workspaces and agent status, own storage and settings.
 

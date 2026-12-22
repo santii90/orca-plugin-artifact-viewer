@@ -51,6 +51,26 @@
   }
 
   /** Pure decision for the main area. Returns { state, message? }. */
+  /** Identity of what the main area shows: scope + focused worktree path. */
+  function settleKey(res) {
+    var ctx = (res && res.context) || {}
+    return JSON.stringify([(res && res.scope) || null, ctx.worktreePath || null])
+  }
+
+  /**
+   * Remembers which (scope, worktree path) pairs already had a settled (indexing false) answer.
+   * An empty list shows the skeleton only before that; later rescans keep the empty state.
+   */
+  function createSettled() {
+    var seen = new Set()
+    return {
+      note: function (res) { if (res && res.context && !res.indexing) seen.add(settleKey(res)) },
+      has: function (res) { return !!res && seen.has(settleKey(res)) },
+      clear: function () { seen.clear() }
+    }
+  }
+
+  /** o.settled: this response's scope + worktree already had a settled answer (see createSettled). */
   function panelState(o) {
     o = o || {}
     var data = o.data
@@ -62,7 +82,7 @@
       return { state: 'no-workspace', message: data.error || 'Focus a workspace to see the artifacts Claude made for it.' }
     }
     var all = data.items || []
-    if (all.length === 0) return { state: data.indexing ? 'skeleton' : 'empty-index' }
+    if (all.length === 0) return { state: data.indexing && !o.settled ? 'skeleton' : 'empty-index' }
     var shown = filterItems(all, { q: o.query, kind: o.kind, pinsOnly: o.pinsOnly }, data.pins)
     if (shown.length === 0) return { state: 'no-results' }
     return { state: 'items' }
@@ -388,15 +408,18 @@
 
   /**
    * A string that changes only when something the panel renders changes: items, sessions, pins,
-   * scope and context, error. Ignores rev, lastIndexedAt and indexing (footer/header only).
+   * scope and context, error. Ignores rev and lastIndexedAt (footer/header only). With an empty
+   * list it tracks whether the skeleton shows (indexing and not yet `settled`, as in panelState);
+   * with items indexing only shows in the header/footer.
    */
-  function viewSignature(res) {
+  function viewSignature(res, settled) {
     if (!res) return ''
     var ctx = res.context || {}
     var sessions = res.sessions || {}
     return JSON.stringify([
       res.scope || null,
       res.error || null,
+      (res.items || []).length === 0 ? !!res.indexing && !settled : null,
       ctx.worktreePath || null,
       ctx.worktreeName || null,
       ctx.repoName || null,
@@ -481,7 +504,9 @@
     ioFallbackDue: ioFallbackDue,
     IO_FALLBACK_MS: IO_FALLBACK_MS,
     dataUrlBytes: dataUrlBytes,
-    viewSignature: viewSignature
+    viewSignature: viewSignature,
+    settleKey: settleKey,
+    createSettled: createSettled
   }
   if (typeof module !== 'undefined') module.exports = AV.model
 })()

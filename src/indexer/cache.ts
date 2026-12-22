@@ -3,7 +3,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { FileState } from './parse.ts'
 
-export const CACHE_VERSION = 1
+// 2: also indexes claude-artifacts MCP publishes and get_artifact titles (older caches skipped those lines, so rescan).
+export const CACHE_VERSION = 2
 
 export type CacheData = {
   version: number
@@ -51,7 +52,8 @@ function validFileState(v: unknown): v is FileState {
     Array.isArray(v.events) &&
     v.events.every(validEvent) &&
     isPlain(v.sessions) &&
-    Object.values(v.sessions).every(validSessionPart)
+    Object.values(v.sessions).every(validSessionPart) &&
+    (v.titles === undefined || (isPlain(v.titles) && Object.values(v.titles).every((t) => typeof t === 'string')))
   )
 }
 

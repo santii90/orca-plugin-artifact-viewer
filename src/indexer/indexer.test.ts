@@ -742,3 +742,217 @@ test('cache: malformed events are dropped on load (and counted) instead of throw
     cleanup(c)
   }
 })
+
+// ---- claude-artifacts MCP publishes ----
+
+const mcpUse = (id: string, tool: string, input: Record<string, unknown>, o = {}) =>
+  base('assistant', { message: { role: 'assistant', content: [{ type: 'tool_use', id, name: tool, input, caller: { type: 'direct' } }] } }, o)
+// Real shape: tool_result content and toolUseResult are both [{type:'text', text:'<JSON>'}].
+const mcpRes = (id: string, body: unknown, o: { at?: string; isError?: boolean } = {}) => {
+  const blocks = typeof body === 'string' ? body : [{ type: 'text', text: JSON.stringify(body) }]
+  return base(
+    'user',
+    {
+      message: { role: 'user', content: [{ tool_use_id: id, type: 'tool_result', content: blocks, ...(o.isError ? { is_error: true } : {}) }] },
+      toolUseResult: blocks
+    },
+    o
+  )
+}
+const mcpOut = (slug: string, extra: Record<string, unknown> = {}) => ({
+  slug: '00000000-0000-0000-0000-000000000001',
+  title: `R ${slug}`,
+  url: `https://claude.ai/artifact/${slug}`,
+  version: `v-${slug}`,
+  ...extra
+})
+
+test('MCP fixture transcript (real publish_files shapes) indexes create + update, ignores errors and get_artifact', async () => {
+  const BOT = 'C:\\work\\bot'
+  const c = mk(BOT)
+  try {
+    const fixture = fileURLToPath(new URL('../../test/fixtures/transcripts/mcp-publish.jsonl', import.meta.url))
+    fs.copyFileSync(fixture, path.join(c.dir, 'mcp-publish.jsonl'))
+    await c.ix.scan([BOT])
+    const q = c.ix.query([BOT])
+    assert.equal(q.items.length, 1)
+    const it = q.items[0]!
+    assert.equal(it.key, 'claude:FixtureMcpSlug00000001')
+    assert.equal(it.url, 'https://claude.ai/artifact/FixtureMcpSlug00000001')
+    assert.equal(it.title, 'テスト用の表')
+    assert.equal(it.publishCount, 2)
+    assert.deepEqual(
+      it.versions.map((v) => [v.action, v.version]),
+      [
+        ['create', '1700000001-0001'],
+        ['update', '1700000002-0002']
+      ]
+    )
+    assert.equal(it.firstSeenAt, Date.parse('2026-12-11T06:28:45.926Z'))
+  } finally {
+    cleanup(c)
+  }
+})
+
+test('MCP publish_version / publish_files / edit_version: create vs update, title chain, other tools ignored', async () => {
+  const c = mk()
+  try {
+    write(c, 's.jsonl', [
+      // create, input title wins over the result title
+      mcpUse('m1', 'mcp__claude-artifacts__publish_version', { title: 'Input title', content: '<!DOCTYPE html>' }, { at: '2026-01-02T10:00:00.000Z' }),
+      mcpRes('m1', mcpOut('Mcp1'), { at: '2026-01-02T10:00:01.000Z' }),
+      // update with no input title and no result title: keeps the earlier title
+      mcpUse('m2', 'mcp__claude-artifacts__edit_version', { slug: 'x', base_version: 'v-Mcp1', edits: [] }, { at: '2026-01-02T11:00:00.000Z' }),
+      mcpRes('m2', mcpOut('Mcp1', { title: undefined, version: 'v2' }), { at: '2026-01-02T11:00:01.000Z' }),
+      // create with no input title: title from the result
+      mcpUse('m3', 'mcp__claude-artifacts__publish_files', { files: [] }, { at: '2026-01-02T12:00:00.000Z' }),
+      mcpRes('m3', mcpOut('Mcp3'), { at: '2026-01-02T12:00:01.000Z' }),
+      // errors, non-JSON text, non-artifact urls, other tools and other servers are ignored
+      mcpUse('m4', 'mcp__claude-artifacts__publish_version', { title: 'Err' }),
+      mcpRes('m4', 'Error: conflict', { isError: true }),
+      mcpUse('m5', 'mcp__claude-artifacts__publish_version', { title: 'Text' }),
+      mcpRes('m5', 'Published https://claude.ai/artifact/NotJson'),
+      mcpUse('m6', 'mcp__claude-artifacts__publish_version', { title: 'Bad url' }),
+      mcpRes('m6', { url: 'https://example.com/artifact/Nope' }),
+      mcpUse('m7', 'mcp__claude-artifacts__get_artifact', { slug: 'x' }),
+      mcpRes('m7', mcpOut('Read1')),
+      mcpUse('m8', 'mcp__other-server__publish_version', { title: 'Other' }),
+      mcpRes('m8', mcpOut('Other1')),
+      mcpUse('m9', 'mcp__claude-artifacts__publish_version_extra', { title: 'Extra' }),
+      mcpRes('m9', mcpOut('Extra1'))
+    ])
+    await c.ix.scan([ROOT])
+    const items = c.ix.query([ROOT]).items
+    assert.deepEqual(
+      items.map((i) => i.key),
+      ['claude:Mcp3', 'claude:Mcp1']
+    )
+    const [m3, m1] = items as [(typeof items)[0], (typeof items)[0]]
+    assert.equal(m3.title, 'R Mcp3')
+    assert.equal(m3.versions[0]!.action, 'create')
+    assert.equal(m1.title, 'Input title')
+    assert.equal(m1.publishCount, 2)
+    assert.deepEqual(
+      m1.versions.map((v) => [v.action, v.version]),
+      [
+        ['create', 'v-Mcp1'],
+        ['update', 'v2']
+      ]
+    )
+  } finally {
+    cleanup(c)
+  }
+})
+
+test('MCP update with an input title renames; Artifact and MCP publishes of the same url merge', async () => {
+  const c = mk()
+  try {
+    write(c, 's.jsonl', [
+      toolUse('a1', { description: 'Built-in' }, { at: '2026-01-02T10:00:00.000Z' }),
+      result('a1', pub('Same1'), { at: '2026-01-02T10:00:01.000Z' }),
+      mcpUse('m1', 'mcp__claude-artifacts__publish_files', { slug: 'x', title: 'Renamed' }, { at: '2026-01-02T11:00:00.000Z' }),
+      mcpRes('m1', mcpOut('Same1', { title: 'Server title' }), { at: '2026-01-02T11:00:01.000Z' })
+    ])
+    await c.ix.scan([ROOT])
+    const items = c.ix.query([ROOT]).items
+    assert.equal(items.length, 1)
+    assert.equal(items[0]!.title, 'Renamed')
+    assert.equal(items[0]!.description, 'Built-in')
+    assert.deepEqual(
+      items[0]!.versions.map((v) => v.action),
+      ['create', 'update']
+    )
+  } finally {
+    cleanup(c)
+  }
+})
+
+test('MCP publish pending across incremental reads; a version-1 cache is rescanned', async () => {
+  const c = mk()
+  try {
+    write(c, 's.jsonl', [mcpUse('m1', 'mcp__claude-artifacts__publish_version', { title: 'Later' })])
+    await c.ix.scan([ROOT])
+    assert.equal(c.ix.query([ROOT]).items.length, 0)
+    append(c, 's.jsonl', [mcpRes('m1', mcpOut('Inc1'))])
+    await c.ix.scan([ROOT])
+    assert.equal(c.ix.query([ROOT]).items[0]?.key, 'claude:Inc1')
+
+    // A cache written before MCP support (version 1) skipped those lines: it must be dropped and rebuilt.
+    const j = JSON.parse(fs.readFileSync(c.cache, 'utf8'))
+    for (const f of Object.values(j.files) as Array<{ events: unknown[] }>) f.events = []
+    j.version = 1
+    fs.writeFileSync(c.cache, JSON.stringify(j))
+    const ix2 = new Indexer({ cacheFile: c.cache, projectsDirs: [c.projects], log: (m) => c.logs.push(m) })
+    await ix2.load()
+    assert.equal(ix2.query([ROOT]).items.length, 0)
+    assert.equal((await ix2.scan([ROOT])).filesRead, 1)
+    assert.equal(ix2.query([ROOT]).items[0]?.key, 'claude:Inc1')
+  } finally {
+    cleanup(c)
+  }
+})
+
+test('MCP result with the JSON block followed by a text note; edit-first artifact; api-request-blob replays ignored', async () => {
+  const c = mk()
+  try {
+    // Shape seen in current Claude Code transcripts: the JSON object comes first, then a plain-text note.
+    const twoBlocks = (body: unknown) => [
+      { type: 'text', text: JSON.stringify(body) },
+      { type: 'text', text: 'Note for the model: share settings are unchanged.' }
+    ]
+    const res2 = (id: string, body: unknown, o: { at?: string } = {}) =>
+      base(
+        'user',
+        { message: { role: 'user', content: [{ tool_use_id: id, type: 'tool_result', content: twoBlocks(body) }] }, toolUseResult: twoBlocks(body) },
+        o
+      )
+    const blob = (id: string, tool: string, body: unknown) =>
+      base('api-request-blob', {
+        message: {
+          content: [
+            { type: 'tool_use', id, name: tool, input: { title: 'Replayed' } },
+            { type: 'tool_result', tool_use_id: id, content: twoBlocks(body) }
+          ]
+        }
+      })
+    write(c, 's.jsonl', [
+      mcpUse('e1', 'mcp__claude-artifacts__publish_files', { files: [], title: 'Two blocks' }, { at: '2026-01-03T10:00:00.000Z' }),
+      res2('e1', mcpOut('Two1', { title: undefined }), { at: '2026-01-03T10:00:01.000Z' }),
+      // Only ever edited in this transcript (created elsewhere): no title anywhere, falls back to the slug.
+      mcpUse('e2', 'mcp__claude-artifacts__edit_version', { slug: 'y', base_version: 'b', edits: [] }, { at: '2026-01-03T11:00:00.000Z' }),
+      res2('e2', mcpOut('Edit1', { title: undefined }), { at: '2026-01-03T11:00:01.000Z' }),
+      blob('e3', 'mcp__claude-artifacts__publish_version', mcpOut('Blob1')),
+      blob('e1', 'mcp__claude-artifacts__publish_files', mcpOut('Two1'))
+    ])
+    await c.ix.scan([ROOT])
+    const items = c.ix.query([ROOT]).items
+    assert.deepEqual(
+      items.map((i) => [i.key, i.title, i.publishCount, i.versions.map((v) => v.action).join()]),
+      [
+        ['claude:Edit1', 'Edit1', 1, 'update'],
+        ['claude:Two1', 'Two blocks', 1, 'create']
+      ]
+    )
+
+    // A get_artifact read names the edit-only artifact (and a never-published one stays unlisted);
+    // a title carried by a publish still wins over the hint.
+    append(c, 's.jsonl', [
+      mcpUse('g1', 'mcp__claude-artifacts__get_artifact', { slug: 'y' }, { at: '2026-01-03T12:00:00.000Z' }),
+      res2('g1', mcpOut('Edit1', { title: 'Named by read' })),
+      mcpUse('g2', 'mcp__claude-artifacts__get_artifact', { slug: 'z' }),
+      res2('g2', mcpOut('ReadOnly1', { title: 'Only read' })),
+      mcpUse('g3', 'mcp__claude-artifacts__get_artifact', { slug: 'w' }),
+      res2('g3', mcpOut('Two1', { title: 'Hint loses' }))
+    ])
+    await c.ix.scan([ROOT])
+    assert.deepEqual(
+      c.ix.query([ROOT]).items.map((i) => [i.key, i.title]),
+      [
+        ['claude:Edit1', 'Named by read'],
+        ['claude:Two1', 'Two blocks']
+      ]
+    )
+  } finally {
+    cleanup(c)
+  }
+})

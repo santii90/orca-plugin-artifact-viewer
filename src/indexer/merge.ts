@@ -46,7 +46,9 @@ export function mergeItems(
 ): MergedItem[] {
   const groups = new Map<string, Array<ClaudeEvent | VisualEvent>>()
   const seen = new Set<string>()
+  const titleHints = new Map<string, string>()
   for (const f of Object.values(files)) {
+    for (const [k, t] of Object.entries(f.titles ?? {})) titleHints.set(k, t)
     for (const ev of f.events) {
       const dk = `${ev.key}\u0000${ev.id}`
       if (seen.has(dk)) continue
@@ -87,7 +89,8 @@ export function mergeItems(
       key,
       kind: last.kind,
       url: '',
-      title: last.title,
+      // MCP updates may carry no title: keep the newest earlier one, else a get_artifact title, else the slug.
+      title: last.title || [...evs].reverse().find((e) => e.title)?.title || titleHints.get(key) || key.replace(/^claude:/, ''),
       firstSeenAt: evs[0]!.at,
       updatedAt: last.at,
       publishCount,

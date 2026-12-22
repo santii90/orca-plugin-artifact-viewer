@@ -37,6 +37,11 @@ function validSessionPart(v: unknown): boolean {
   return isPlain(v) && typeof v.firstAt === 'number' && typeof v.lastAt === 'number'
 }
 
+// A string-valued hint (an unreleased build wrote those) is rejected, so its file is read again.
+function validTitleHint(h: unknown): boolean {
+  return isPlain(h) && typeof h.title === 'string' && h.title !== '' && typeof h.at === 'number'
+}
+
 function validFileState(v: unknown): v is FileState {
   return (
     isPlain(v) &&
@@ -53,7 +58,7 @@ function validFileState(v: unknown): v is FileState {
     v.events.every(validEvent) &&
     isPlain(v.sessions) &&
     Object.values(v.sessions).every(validSessionPart) &&
-    (v.titles === undefined || (isPlain(v.titles) && Object.values(v.titles).every((t) => typeof t === 'string')))
+    (v.titles === undefined || (isPlain(v.titles) && Object.values(v.titles).every(validTitleHint)))
   )
 }
 

@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { MAX_VERSIONS } from '../types.ts'
 import type { Item, ItemVersion, SessionRef } from '../types.ts'
-import type { ClaudeEvent, FileState, VisualEvent } from './parse.ts'
+import type { ClaudeEvent, FileState, TitleHint, VisualEvent } from './parse.ts'
 
 export type MergedItem = { item: Item; cwds: string[] }
 export type MergeResult = { items: MergedItem[]; sessions: Record<string, SessionRef> }
@@ -40,15 +40,31 @@ export function mergeSessions(files: Record<string, FileState>): Record<string, 
   return out
 }
 
+/**
+ * Newest title among the item's titled publishes and its get_artifact hint (a publish wins a tie);
+ * a publish without a title never erases one. Nothing titled: the slug.
+ */
+function itemTitle(key: string, evs: Array<ClaudeEvent | VisualEvent>, hint: TitleHint | undefined): string {
+  let best: { title: string; at: number } | undefined
+  for (const e of evs) if (e.title && (!best || e.at >= best.at)) best = { title: e.title, at: e.at }
+  if (hint && key.startsWith('claude:') && (!best || hint.at > best.at)) best = hint
+  return best?.title || key.replace(/^claude:/, '')
+}
+
 export function mergeItems(
   files: Record<string, FileState>,
   fileExists: (p: string) => boolean = fs.existsSync
 ): MergedItem[] {
   const groups = new Map<string, Array<ClaudeEvent | VisualEvent>>()
   const seen = new Set<string>()
-  const titleHints = new Map<string, string>()
+  // Newest get_artifact title per key across files; equal times fall back to the title so the
+  // winner does not depend on file order.
+  const titleHints = new Map<string, TitleHint>()
   for (const f of Object.values(files)) {
-    for (const [k, t] of Object.entries(f.titles ?? {})) titleHints.set(k, t)
+    for (const [k, h] of Object.entries(f.titles ?? {})) {
+      const cur = titleHints.get(k)
+      if (!cur || h.at > cur.at || (h.at === cur.at && h.title > cur.title)) titleHints.set(k, h)
+    }
     for (const ev of f.events) {
       const dk = `${ev.key}\u0000${ev.id}`
       if (seen.has(dk)) continue
@@ -89,8 +105,7 @@ export function mergeItems(
       key,
       kind: last.kind,
       url: '',
-      // MCP updates may carry no title: keep the newest earlier one, else a get_artifact title, else the slug.
-      title: last.title || [...evs].reverse().find((e) => e.title)?.title || titleHints.get(key) || key.replace(/^claude:/, ''),
+      title: itemTitle(key, evs, titleHints.get(key)),
       firstSeenAt: evs[0]!.at,
       updatedAt: last.at,
       publishCount,

@@ -7,9 +7,12 @@ export type ItemKind = 'claude' | 'visual'
 export type ItemVersion = {
   at: number
   sessionId: string
-  /** claude: 'create' when the publish had no `url` input, else 'update'. visual: always 'create'. */
+  /**
+   * claude: 'update' when the publish named an existing artifact (Artifact tool: a `url` input;
+   * claude-artifacts MCP: a `slug` input), else 'create'. visual: always 'create'.
+   */
   action: 'create' | 'update'
-  /** claude: toolUseResult.version (opaque string id) when present. */
+  /** claude: the publish result's `version` (opaque string id) when present: toolUseResult for the Artifact tool, the result JSON for MCP. */
   version?: string
 }
 

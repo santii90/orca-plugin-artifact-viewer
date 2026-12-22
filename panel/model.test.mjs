@@ -407,3 +407,36 @@ test('viewSignature tracks indexing only while the list is empty (skeleton vs em
   const b = clone(); b.indexing = false
   assert.equal(M.viewSignature(a), M.viewSignature(b))
 })
+
+test('empty repo: skeleton only until the first settled answer per scope + worktree; rescans keep the empty state', () => {
+  const settled = M.createSettled()
+  const ctxA = { ...fx.context, worktreePath: 'C:\\repo-a' }
+  const ctxB = { ...fx.context, worktreePath: 'C:\\repo-b' }
+  const res = (context, indexing, scope = 'repo') => ({ scope, context, pins: [], items: [], sessions: {}, indexing })
+  // What app.js does with each answer: note it, then sign and pick the state with the settled flag.
+  const show = (r) => {
+    settled.note(r)
+    const s = settled.has(r)
+    return { state: M.panelState({ data: r, settled: s }).state, sig: M.viewSignature(r, s) }
+  }
+
+  const a1 = show(res(ctxA, true))
+  assert.equal(a1.state, 'skeleton')
+  const a2 = show(res(ctxA, false))
+  assert.equal(a2.state, 'empty-index')
+  assert.notEqual(a2.sig, a1.sig) // the settle re-renders
+  const a3 = show(res(ctxA, true)) // a slow rescan of the same repo
+  assert.equal(a3.state, 'empty-index')
+  assert.equal(a3.sig, a2.sig) // no re-render, no skeleton flicker
+
+  // First visit to another repo, and another scope of the same repo: skeleton, then settle.
+  assert.equal(show(res(ctxB, true)).state, 'skeleton')
+  assert.equal(show(res(ctxB, false)).state, 'empty-index')
+  assert.equal(show(res(ctxA, true, 'worktree')).state, 'skeleton')
+  assert.equal(show(res(ctxA, false, 'worktree')).state, 'empty-index')
+  // Back to the first one while it rescans: still the empty state.
+  assert.equal(show(res(ctxA, true)).state, 'empty-index')
+  // No context (no workspace) never counts as settled.
+  settled.note({ scope: 'repo', items: [], indexing: false })
+  assert.equal(settled.has({ scope: 'repo', context: {} }), false)
+})

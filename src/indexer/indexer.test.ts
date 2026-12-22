@@ -5,7 +5,9 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Indexer } from './index.ts'
 import { encodeProjectDir } from './encode.ts'
-import { parseDirectives } from './parse.ts'
+import { newFileState, parseDirectives } from './parse.ts'
+import type { ClaudeEvent, FileState } from './parse.ts'
+import { mergeItems } from './merge.ts'
 
 const ROOT = 'C:\\work\\demo'
 const SID = 'sess-1'
@@ -748,7 +750,7 @@ test('cache: malformed events are dropped on load (and counted) instead of throw
 const mcpUse = (id: string, tool: string, input: Record<string, unknown>, o = {}) =>
   base('assistant', { message: { role: 'assistant', content: [{ type: 'tool_use', id, name: tool, input, caller: { type: 'direct' } }] } }, o)
 // Real shape: tool_result content and toolUseResult are both [{type:'text', text:'<JSON>'}].
-const mcpRes = (id: string, body: unknown, o: { at?: string; isError?: boolean } = {}) => {
+const mcpRes = (id: string, body: unknown, o: { at?: string; isError?: boolean; sidechain?: boolean } = {}) => {
   const blocks = typeof body === 'string' ? body : [{ type: 'text', text: JSON.stringify(body) }]
   return base(
     'user',
@@ -950,6 +952,156 @@ test('MCP result with the JSON block followed by a text note; edit-first artifac
       [
         ['claude:Edit1', 'Named by read'],
         ['claude:Two1', 'Two blocks']
+      ]
+    )
+  } finally {
+    cleanup(c)
+  }
+})
+
+// ---- title hints (get_artifact), title fallbacks, MCP edge cases ----
+
+const getArt = (id: string, slug: string, title: string, at: string) => [
+  mcpUse(id, 'mcp__claude-artifacts__get_artifact', { slug: 'x' }, { at }),
+  mcpRes(id, mcpOut(slug, { title }), { at })
+]
+const T = (h: number) => `2026-01-05T${String(h).padStart(2, '0')}:00:00.000Z`
+
+test('title hints: newest get_artifact title wins across files, whatever the file order', () => {
+  const ev = (title: string, at: number): ClaudeEvent => ({
+    kind: 'claude', key: 'claude:H1', id: `e${at}`, at, sessionId: 's', cwd: ROOT, action: 'update', title, url: 'https://claude.ai/artifact/H1'
+  })
+  const fa = (): FileState => ({ ...newFileState(), events: [ev('', 10)], titles: { 'claude:H1': { title: 'Older hint', at: 20 } } })
+  const fb = (): FileState => ({ ...newFileState(), titles: { 'claude:H1': { title: 'Newer hint', at: 30 } } })
+  const t = (files: Record<string, FileState>) => mergeItems(files, () => true).map((m) => m.item.title)
+  assert.deepEqual(t({ a: fa(), b: fb() }), ['Newer hint'])
+  assert.deepEqual(t({ b: fb(), a: fa() }), ['Newer hint'])
+  // Equal times: the winner still does not depend on the order.
+  const fc = (): FileState => ({ ...newFileState(), titles: { 'claude:H1': { title: 'Same time B', at: 30 } } })
+  assert.deepEqual(t({ a: fa(), b: fb(), c: fc() }), t({ c: fc(), b: fb(), a: fa() }))
+  // A hint alone never makes an item; a titled publish newer than the hint wins.
+  assert.deepEqual(t({ b: fb() }), [])
+  assert.deepEqual(t({ a: { ...fa(), events: [ev('Publish title', 40)] }, b: fb() }), ['Publish title'])
+})
+
+test('title hints in two transcripts, both orders, against publish titles', async () => {
+  for (const [first, second] of [['a.jsonl', 'b.jsonl'], ['b.jsonl', 'a.jsonl']]) {
+    const c = mk()
+    try {
+      // First file: titled create at 1, hint at 2, untitled edit at 5. Second file: hint at 3, the newest title.
+      write(c, first!, [
+        mcpUse('p1', 'mcp__claude-artifacts__publish_files', { files: [], title: 'Created' }, { at: T(1) }),
+        mcpRes('p1', mcpOut('Hx', { title: undefined }), { at: T(1) }),
+        ...getArt('g1', 'Hx', 'Hint at 2', T(2)),
+        mcpUse('p2', 'mcp__claude-artifacts__edit_version', { slug: 'x', edits: [] }, { at: T(5) }),
+        mcpRes('p2', mcpOut('Hx', { title: undefined }), { at: T(5) })
+      ])
+      write(c, second!, [...getArt('g2', 'Hx', 'Hint at 3', T(3))])
+      await c.ix.scan([ROOT])
+      assert.deepEqual(c.ix.query([ROOT]).items.map((i) => [i.title, i.publishCount]), [['Hint at 3', 2]])
+      // A titled publish newer than every hint takes over; a later titleless one does not erase it.
+      append(c, first!, [
+        mcpUse('p3', 'mcp__claude-artifacts__publish_files', { slug: 'x', title: 'Renamed at 6' }, { at: T(6) }),
+        mcpRes('p3', mcpOut('Hx', { title: undefined }), { at: T(6) }),
+        mcpUse('p4', 'mcp__claude-artifacts__edit_version', { slug: 'x', edits: [] }, { at: T(7) }),
+        mcpRes('p4', mcpOut('Hx', { title: undefined }), { at: T(7) })
+      ])
+      await c.ix.scan([ROOT])
+      assert.equal(c.ix.query([ROOT]).items[0]!.title, 'Renamed at 6')
+      // Within one file the newest hint wins too, even if its line comes first.
+      append(c, second!, [...getArt('g3', 'Hx', 'Hint at 8', T(8)), ...getArt('g4', 'Hx', 'Stale hint at 4', T(4))])
+      await c.ix.scan([ROOT])
+      assert.equal(c.ix.query([ROOT]).items[0]!.title, 'Hint at 8')
+    } finally {
+      cleanup(c)
+    }
+  }
+})
+
+test('cache: titles of the wrong shape (old string values, bad entries) drop the file so it is read again', async () => {
+  const c = mk()
+  try {
+    write(c, 's.jsonl', [
+      mcpUse('p1', 'mcp__claude-artifacts__edit_version', { slug: 'x', edits: [] }, { at: T(1) }),
+      mcpRes('p1', mcpOut('Cx', { title: undefined }), { at: T(1) }),
+      ...getArt('g1', 'Cx', 'From hint', T(2))
+    ])
+    await c.ix.scan([ROOT])
+    assert.equal(c.ix.query([ROOT]).items[0]!.title, 'From hint')
+    const good = JSON.parse(fs.readFileSync(c.cache, 'utf8'))
+    const f0 = Object.keys(good.files)[0]!
+    assert.deepEqual(good.files[f0].titles, { 'claude:Cx': { title: 'From hint', at: Date.parse(T(2)) } })
+
+    for (const bad of [{ 'claude:Cx': 'From hint' }, { 'claude:Cx': { title: 1, at: 2 } }, { 'claude:Cx': { title: '', at: 2 } }, ['x']]) {
+      const j = JSON.parse(JSON.stringify(good))
+      j.files[f0].titles = bad
+      fs.writeFileSync(c.cache, JSON.stringify(j))
+      const logs: string[] = []
+      const ix = new Indexer({ cacheFile: c.cache, projectsDirs: [c.projects], log: (m) => logs.push(m) })
+      await ix.load()
+      assert.ok(logs.some((l) => /dropped 1 invalid cache entry/.test(l)), JSON.stringify(bad))
+      assert.equal(ix.query([ROOT]).items.length, 0)
+      assert.equal((await ix.scan([ROOT])).filesRead, 1)
+      assert.equal(ix.query([ROOT]).items[0]!.title, 'From hint')
+    }
+  } finally {
+    cleanup(c)
+  }
+})
+
+test('pending MCP publish and get_artifact survive a cache round trip', async () => {
+  const c = mk()
+  try {
+    write(c, 's.jsonl', [
+      mcpUse('p1', 'mcp__claude-artifacts__edit_version', { slug: 'x', edits: [] }, { at: T(1) }),
+      mcpUse('g1', 'mcp__claude-artifacts__get_artifact', { slug: 'x' }, { at: T(2) })
+    ])
+    await c.ix.scan([ROOT])
+    const ix2 = new Indexer({ cacheFile: c.cache, projectsDirs: [c.projects], log: () => {} })
+    await ix2.load()
+    append(c, 's.jsonl', [mcpRes('p1', mcpOut('Rt', { title: undefined }), { at: T(1) }), mcpRes('g1', mcpOut('Rt', { title: 'Round trip' }), { at: T(2) })])
+    assert.equal((await ix2.scan([ROOT])).filesRead, 1)
+    assert.deepEqual(ix2.query([ROOT]).items.map((i) => [i.key, i.title]), [['claude:Rt', 'Round trip']])
+  } finally {
+    cleanup(c)
+  }
+})
+
+test('MCP tool_result without toolUseResult is indexed; an MCP publish in a sidechain is ignored', async () => {
+  const c = mk()
+  try {
+    const bare = (id: string, body: unknown) =>
+      base('user', { message: { role: 'user', content: [{ tool_use_id: id, type: 'tool_result', content: [{ type: 'text', text: JSON.stringify(body) }] }] } })
+    write(c, 's.jsonl', [
+      mcpUse('p1', 'mcp__claude-artifacts__publish_version', { title: 'No tur' }),
+      bare('p1', mcpOut('NoTur1')),
+      mcpUse('p2', 'mcp__claude-artifacts__publish_version', { title: 'Side' }, { sidechain: true }),
+      mcpRes('p2', mcpOut('Side1'), { sidechain: true })
+    ])
+    await c.ix.scan([ROOT])
+    assert.deepEqual(c.ix.query([ROOT]).items.map((i) => [i.key, i.title]), [['claude:NoTur1', 'No tur']])
+  } finally {
+    cleanup(c)
+  }
+})
+
+test('Artifact tool: an update with no title keeps the earlier title; an untitled create falls back to the slug', async () => {
+  const c = mk()
+  try {
+    write(c, 's.jsonl', [
+      toolUse('a1', { title: 'Real title' }, { at: T(1) }),
+      result('a1', pub('Keep1', { title: undefined }), { at: T(1) }),
+      toolUse('a2', { url: 'https://claude.ai/artifact/Keep1' }, { at: T(2) }),
+      result('a2', pub('Keep1', { title: undefined }), { at: T(2) }),
+      toolUse('a3', {}, { at: T(3) }),
+      result('a3', pub('Bare1', { title: undefined }), { at: T(3) })
+    ])
+    await c.ix.scan([ROOT])
+    assert.deepEqual(
+      c.ix.query([ROOT]).items.map((i) => [i.key, i.title, i.versions.map((v) => v.action).join()]),
+      [
+        ['claude:Bare1', 'Bare1', 'create'],
+        ['claude:Keep1', 'Real title', 'create,update']
       ]
     )
   } finally {

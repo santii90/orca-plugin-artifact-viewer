@@ -70,9 +70,11 @@ export type FileState = {
   scratch: Record<string, string>
   events: Array<ClaudeEvent | VisualEvent>
   sessions: Record<string, SessionPart>
-  /** Item key -> title seen in a get_artifact result; used only when no publish carried a title. */
-  titles?: Record<string, string>
+  /** Item key -> newest title seen in a get_artifact result, with the result's time. Never lists an item. */
+  titles?: Record<string, TitleHint>
 }
+
+export type TitleHint = { title: string; at: number }
 
 export function newFileState(): FileState {
   return { size: 0, mtimeMs: 0, offset: 0, pending: {}, pendingVisuals: [], scratch: {}, events: [], sessions: {} }
@@ -317,7 +319,12 @@ export function applyLine(state: FileState, line: unknown, pos: number): void {
         if (!res || !url || !slug) continue
         if (pend.titleOnly) {
           const t = str(res.title)
-          if (t) (state.titles ??= {})[`claude:${slug}`] = t
+          if (t) {
+            const titles = (state.titles ??= {})
+            const k = `claude:${slug}`
+            const prev = titles[k]
+            if (!prev || at >= prev.at) titles[k] = { title: t, at }
+          }
           continue
         }
         state.events.push({
@@ -352,7 +359,8 @@ export function applyLine(state: FileState, line: unknown, pos: number): void {
         cwd: pend.cwd || cwd,
         action: pend.hasUrl ? 'update' : 'create',
         version: str(tur.version),
-        title: str(tur.title) ?? pend.inputTitle ?? pend.description ?? slug,
+        // Empty title: the merge keeps the item's earlier title, else falls back to the slug.
+        title: str(tur.title) ?? pend.inputTitle ?? pend.description ?? '',
         description: pend.description,
         artifactType,
         url

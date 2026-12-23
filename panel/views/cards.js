@@ -102,6 +102,10 @@
       kind: item.kind,
       title: item.title || 'Untitled',
       description: item.description || '',
+      tip: m.titleTip(item),
+      missing: !!item.missing,
+      hidden: !!vm.showHidden,
+      madeIn: item.source || null,
       pinned: pinned,
       selected: vm.selectedKey === item.key,
       cover: describeCover(item),
@@ -109,6 +113,7 @@
       thumbReason: (vm.thumbReason && vm.thumbReason(item.key)) || null,
       meta: {
         worktree: wt,
+        session: sessionTitle(vm, item),
         source: sessionTitle(vm, item) || wt,
         time: m.relTime(item.updatedAt, vm.now),
         fullTime: m.fullTime(item.updatedAt),
@@ -300,17 +305,17 @@
   }
 
   function renderCard(card, actions, io, inRail) {
-    var art = el('article', 'av-cards-card' + (card.selected ? ' is-sel' : ''))
+    var art = el('article', 'av-cards-card' + (card.selected ? ' is-sel' : '') + (card.missing ? ' is-missing' : ''))
     art.tabIndex = 0
     art.dataset.key = card.key
-    art.setAttribute('aria-label', card.title)
+    art.setAttribute('aria-label', card.title + (card.missing ? ' (file missing)' : ''))
     if (io) io.observe(art)
     else if (actions.wantThumb) actions.wantThumb(card.key)
 
     var thumb = el('div', 'av-cards-thumb')
     thumb.appendChild(coverArt(card.cover))
     if (card.thumbUrl) thumb.appendChild(thumbImg(card.thumbUrl))
-    else if (card.thumbReason) thumb.title = 'No preview: ' + card.thumbReason
+    else if (card.thumbReason && !card.missing) thumb.title = 'No preview: ' + card.thumbReason
 
     var badge = el('span', 'av-cards-kind av-cards-kind-' + card.kind)
     badge.appendChild(AV.icon(card.kind === 'visual' ? 'visual' : 'artifact'))
@@ -323,6 +328,7 @@
       thumb.appendChild(pb)
     }
 
+    if (card.missing) thumb.appendChild(AV.missingTag())
     var ovl = el('div', 'av-cards-ovl')
     var open = el('button', 'av-cards-open')
     open.type = 'button'
@@ -335,13 +341,13 @@
       actions.open(card.key)
     })
     ovl.appendChild(open)
-    thumb.appendChild(ovl)
+    if (!card.missing) thumb.appendChild(ovl)
     art.appendChild(thumb)
 
     var meta = el('div', 'av-cards-meta')
     var mt = el('div', 'av-cards-mt')
     var ct = el('div', 'av-cards-title', card.title)
-    ct.title = card.title
+    ct.title = card.tip
     mt.appendChild(ct)
     if (inRail && card.description) mt.appendChild(el('div', 'av-cards-desc', card.description))
     var cm = el('div', 'av-cards-cm')
@@ -349,13 +355,18 @@
     var tm = el('span', 'av-cards-time', card.meta.time)
     tm.title = card.meta.fullTime
     cm.appendChild(tm)
-    if (card.meta.source) {
+    if (card.madeIn) {
+      var made = AV.sourceTag(card.madeIn)
+      if (card.meta.session) made.title += '\n' + card.meta.session
+      cm.appendChild(made)
+    } else if (card.meta.source) {
       cm.appendChild(el('span', 'av-cards-dot', '·'))
       var src = el('span', 'av-cards-src', card.meta.source)
       src.title = card.meta.source + (card.meta.worktree && card.meta.worktree !== card.meta.source ? ' — ' + card.meta.worktree : '')
       cm.appendChild(src)
     }
     mt.appendChild(cm)
+    if (card.hidden) mt.appendChild(AV.unhideButton(function () { actions.hide(card.key, false) }))
     meta.appendChild(mt)
     var more = iconBtn('more', 'More actions', 'av-iconbtn-sm av-cards-more')
     more.setAttribute('aria-haspopup', 'menu')

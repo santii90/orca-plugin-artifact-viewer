@@ -1,17 +1,22 @@
+import fs from 'node:fs'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { Item, ListContext, ListResponse, OpenMode, OpenResult, Scope, SessionRef, ThumbResult } from './types.ts'
-import { resolveScope } from './scope.ts'
+import { resolveScope, type ResolvedScope } from './scope.ts'
+import { createSourceResolver, NO_TRANSCRIPT, toKnownWorkspaces } from './sources.ts'
+import { chatScratchDir, findOrphanVisuals } from './orphans.ts'
+import { applyTitles, asKeys, asTitles, MAX_KEY_LEN, setHidden, setTitle } from './marks.ts'
 import { CliError, createCliRunner, defaultFinderEnv, extractPageId, resolveCli, tabCreateArgs, tabFocusArgs } from './cli.ts'
 import { createThumbManager, type CaptureIo, type ProcDeps, type ThumbManager } from './thumbs.ts'
 import { cacheFilePath, defaultPathsEnv, findBrowser, projectsDirsReport, thumbsDir, type PathsEnv, type ProjectsDirsReport } from './paths.ts'
 
 export type IndexerLike = {
   load(): Promise<void>
+  /** `roots` null = everything (scope "all"), here and in `query`. */
   scan(
-    roots: string[],
+    roots: string[] | null,
     signal?: AbortSignal
   ): Promise<{ changed: boolean; filesRead: number; failed?: number; cacheWriteError?: string }>
-  query(roots: string[]): { items: Item[]; sessions: Record<string, SessionRef> }
+  query(roots: string[] | null): { items: Item[]; sessions: Record<string, SessionRef> }
   clear(): Promise<void>
   readonly rev: number
   readonly lastIndexedAt: number | null
@@ -33,6 +38,8 @@ export type WorkerDeps = {
   thumbIo?: { io?: CaptureIo; proc?: ProcDeps }
   /** Overrides where thumbnails are stored (tests). */
   thumbsDir?: string
+  /** Overrides Orca's chat scratch folder (tests). */
+  chatScratchDir?: string
 }
 
 const snippet = (v: unknown): string => {
@@ -55,6 +62,8 @@ const DEFAULTS = {
 }
 const MAX_PINS = 500
 const OPEN_URL = /^(https:\/\/claude\.ai\/(code\/)?artifact\/|file:\/\/\/)/
+/** `scannedAt` key of a scan of every project folder. */
+const ALL_KEY = '*'
 const CLI_HINT = 'Orca CLI not found. Set its path in the plugin settings ("Orca CLI path").'
 
 const rootKey = (p: string): string => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
@@ -77,7 +86,12 @@ export function createWorker(deps: WorkerDeps): {
   let scanError: string | null = null
   let thumbClearFailed = false
   let builtDirsKey = ''
-  let pinChain: Promise<unknown> = Promise.resolve()
+  /** Storage writes (pins, hidden, titles) run one at a time. */
+  let writeChain: Promise<unknown> = Promise.resolve()
+  /** The panel's last list was for scope "all": scans then cover every project folder. */
+  let wantsAll = false
+  /** Chat visuals no transcript points to, as of the last scan of everything. */
+  let orphans: Item[] = []
   let lastPostAt = 0
   let trailing: ReturnType<typeof setTimeout> | null = null
   let debounce: ReturnType<typeof setTimeout> | null = null
@@ -105,6 +119,7 @@ export function createWorker(deps: WorkerDeps): {
   function buildIndexer(report: ProjectsDirsReport = dirsReport()): void {
     scanError = null
     builtDirsKey = report.dirs.join('\n')
+    orphans = []
     orca.log(`indexer: ${report.dirs.length} projects dir(s)`)
     indexer = deps.createIndexer(
       { cacheFile: cacheFilePath(pathsEnv()), projectsDirs: report.dirs, log: (m) => orca.log(m) },
@@ -143,6 +158,8 @@ export function createWorker(deps: WorkerDeps): {
   }
 
   const scanRoots = (): string[] => [...known.values()].map((v) => v.path)
+  /** What the next scan covers; null = every project folder. */
+  const scanTarget = (): string[] | null => (wantsAll ? null : scanRoots())
 
   function needsScan(roots: string[]): boolean {
     const now = Date.now()
@@ -155,8 +172,8 @@ export function createWorker(deps: WorkerDeps): {
   /** Starts a background scan unless one is running. Never awaited by request handlers. */
   function startScan(): boolean {
     if (scan || disposed) return false
-    const roots = scanRoots()
-    if (roots.length === 0) return false
+    const roots = scanTarget()
+    if (roots?.length === 0) return false
     const report = dirsReport()
     if (report.dirs.join('\n') !== builtDirsKey) buildIndexer(report)
     const mine = new AbortController()
@@ -167,6 +184,11 @@ export function createWorker(deps: WorkerDeps): {
         await loadPromise
         const r = await indexer.scan(roots, mine.signal)
         if (mine.signal.aborted) return
+        if (!roots) {
+          const found = await refreshOrphans()
+          if (mine.signal.aborted) return
+          orphans = found
+        }
         const parts: string[] = []
         if (r.failed && r.failed > 0) parts.push(`Could not read ${r.failed} transcript file(s) (see \`orca plugin logs\`)`)
         if (r.cacheWriteError) {
@@ -175,7 +197,7 @@ export function createWorker(deps: WorkerDeps): {
         }
         if (thumbClearFailed) parts.push('thumbnail cache could not be cleared')
         scanError = parts.length > 0 ? parts.join('; ').replace(/^./, (c) => c.toUpperCase()) : null
-        orca.log(`scan done: ${roots.length} root(s), ${r.filesRead} file(s) read, changed=${r.changed}, failed=${r.failed ?? 0}`)
+        orca.log(`scan done: ${roots ? `${roots.length} root(s)` : 'everything'}, ${r.filesRead} file(s) read, changed=${r.changed}, failed=${r.failed ?? 0}`)
       } catch (e) {
         if (!mine.signal.aborted) {
           scanError = `Indexing failed: ${errMsg(e)}`
@@ -185,11 +207,12 @@ export function createWorker(deps: WorkerDeps): {
         if (scan === mine) {
           scan = null
           const now = Date.now()
-          for (const r of roots) scannedAt.set(rootKey(r), now)
+          // A scan of everything covers the known roots too.
+          for (const r of roots ?? [ALL_KEY, ...scanRoots()]) scannedAt.set(rootKey(r), now)
           if (!mine.signal.aborted && !disposed) {
             postChanged()
-            // A root that arrived while this scan ran has not been scanned yet.
-            if (scanRoots().some((r) => !scannedAt.has(rootKey(r)))) startScan()
+            // A root (or scope "all") that arrived while this scan ran has not been scanned yet.
+            if ((scanTarget() ?? [ALL_KEY]).some((r) => !scannedAt.has(rootKey(r)))) startScan()
           }
         }
       }
@@ -212,6 +235,55 @@ export function createWorker(deps: WorkerDeps): {
     }
   }
 
+  async function readTitles(): Promise<Map<string, string>> {
+    return asTitles(await orca.storage.get('titles'))
+  }
+
+  async function readMarksLenient(): Promise<{ hidden: string[]; titles: Map<string, string>; failed: boolean }> {
+    try {
+      const [hidden, titles] = await Promise.all([orca.storage.get('hidden'), readTitles()])
+      return { hidden: asKeys(hidden), titles, failed: false }
+    } catch (e) {
+      orca.log(`hidden/titles read failed: ${errMsg(e)}`)
+      return { hidden: [], titles: new Map(), failed: true }
+    }
+  }
+
+  async function refreshOrphans(): Promise<Item[]> {
+    // Windows and macOS ignore case in file names, so a transcript may spell one differently.
+    const fold = (k: string): string => (pathsEnv().platform === 'linux' ? k : k.toLowerCase())
+    const known = new Set(indexer.query(null).items.map((i) => fold(i.key)))
+    return findOrphanVisuals(deps.chatScratchDir ?? chatScratchDir(pathsEnv()), (k) => known.has(fold(k)), (m) => orca.log(m))
+  }
+
+  /** Every indexed item plus the orphan visuals still on disk, newest first. */
+  function queryAll(): { items: Item[]; sessions: Record<string, SessionRef> } {
+    const q = indexer.query(null)
+    const keys = new Set(q.items.map((i) => i.key))
+    const extra = orphans.filter((o) => !keys.has(o.key) && fs.existsSync(o.filePath!))
+    if (extra.length === 0) return q
+    return { items: [...q.items, ...extra].sort((a, b) => b.updatedAt - a.updatedAt), sessions: q.sessions }
+  }
+
+  /** Names the source of a cwd, with the workspaces and Bots as they are now. */
+  async function sourceResolver(): Promise<ReturnType<typeof createSourceResolver>> {
+    let listed: unknown = null
+    try {
+      listed = await host().call('workspace.list')
+    } catch (e) {
+      orca.log(`sources: workspace.list failed: ${errMsg(e)}`)
+    }
+    return createSourceResolver(pathsEnv(), toKnownWorkspaces(listed), (m) => orca.log(m))
+  }
+
+  async function withSources(q: { items: Item[]; sessions: Record<string, SessionRef> }): Promise<typeof q> {
+    const sourceOf = await sourceResolver()
+    return {
+      items: q.items.map((i) => ({ ...i, source: i.orphan ? NO_TRANSCRIPT : sourceOf(i.lastCwd).source })),
+      sessions: Object.fromEntries(Object.entries(q.sessions).map(([id, s]) => [id, { ...s, source: sourceOf(s.cwd).source }]))
+    }
+  }
+
   async function waitLoaded(): Promise<void> {
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
@@ -222,8 +294,11 @@ export function createWorker(deps: WorkerDeps): {
   }
 
   async function list(scope: Scope): Promise<ListResponse> {
-    if (scope !== 'repo' && scope !== 'worktree') throw invalid('scope must be "repo" or "worktree"')
+    if (scope !== 'repo' && scope !== 'worktree' && scope !== 'all') throw invalid('scope must be "repo", "worktree" or "all"')
+    const all = scope === 'all'
+    wantsAll = all
     const { pins, failed: pinsFailed } = await readPinsLenient()
+    const marks = await readMarksLenient()
     let context = emptyContext
     let roots: string[] = []
     let error: string | undefined
@@ -231,9 +306,10 @@ export function createWorker(deps: WorkerDeps): {
       const r = await resolveScope(host(), scope, (m) => orca.log(m))
       context = r.context
       roots = r.roots
-      error = r.error
+      if (!all) error = r.error
     } catch (e) {
-      error = errMsg(e)
+      // "all" needs no workspace: a Bot's chat has none.
+      if (!all) error = errMsg(e)
     }
     await waitLoaded()
     const report = dirsReport()
@@ -243,15 +319,14 @@ export function createWorker(deps: WorkerDeps): {
             report.missingConfigured.length > 0 ? ` Configured folder(s) not found: ${report.missingConfigured.join(', ')}.` : ''
           } Check the 'Claude config folders' setting.`
         : undefined
-    if (roots.length > 0) {
-      remember(roots)
-      if (!scan && needsScan(roots)) startScan()
-    }
+    if (roots.length > 0) remember(roots)
+    if (!scan && needsScan(all ? [ALL_KEY] : roots)) startScan()
     let items: Item[] = []
     let sessions: Record<string, SessionRef> = {}
-    if (roots.length > 0) {
+    if (all || roots.length > 0) {
       try {
-        ;({ items, sessions } = indexer.query(roots))
+        ;({ items, sessions } = all ? await withSources(queryAll()) : indexer.query(roots))
+        items = applyTitles(items, marks.titles)
       } catch (e) {
         error = `Index query failed: ${errMsg(e)}`
         orca.log(error)
@@ -272,14 +347,15 @@ export function createWorker(deps: WorkerDeps): {
       items,
       sessions,
       pins,
+      hidden: marks.hidden,
       lastIndexedAt: indexer.lastIndexedAt,
-      ...(((e) => (e ? { error: e } : {}))(error ?? dirsError ?? scanError ?? (pinsFailed ? 'Could not read pins' : undefined)))
+      ...(((e) => (e ? { error: e } : {}))(error ?? dirsError ?? scanError ?? (pinsFailed ? 'Could not read pins' : marks.failed ? 'Could not read hidden items and new names' : undefined)))
     }
   }
 
   async function refresh(full: boolean): Promise<{ started: boolean; reason?: string }> {
     if (disposed) return { started: false, reason: 'Worker is stopping' }
-    if (known.size === 0) {
+    if (!wantsAll && known.size === 0) {
       try {
         const r = await resolveScope(host(), 'repo')
         if (r.roots.length === 0) return { started: false, reason: r.error ?? 'No worktrees to scan' }
@@ -319,18 +395,9 @@ export function createWorker(deps: WorkerDeps): {
   async function open(key: string, mode: OpenMode = 'tab'): Promise<OpenResult> {
     if (typeof key !== 'string' || !key) throw invalid('key is required')
     if (mode !== 'tab' && mode !== 'beside') throw invalid('mode must be "tab" or "beside"')
-    let resolved
+    let item: Item | null
     try {
-      resolved = await resolveScope(host(), 'repo', (m) => orca.log(m))
-    } catch (e) {
-      return { ok: false, reason: errMsg(e) }
-    }
-    const { worktreePath } = resolved.context
-    if (!worktreePath) return { ok: false, reason: resolved.error ?? 'No workspace focused' }
-    let item: Item | undefined
-    try {
-      await waitLoaded()
-      item = indexer.query(resolved.roots).items.find((i) => i.key === key)
+      item = await findItem(key)
     } catch (e) {
       orca.log(`open: index query failed: ${errMsg(e)}`)
       return { ok: false, reason: `Index query failed: ${errMsg(e)}` }
@@ -339,6 +406,28 @@ export function createWorker(deps: WorkerDeps): {
     if (typeof item.url !== 'string' || !OPEN_URL.test(item.url)) {
       return { ok: false, reason: 'Refusing to open a URL that is not https://claude.ai/... or file:///...' }
     }
+    if (item.missing) return { ok: false, reason: 'The file of this visual no longer exists' }
+    let resolved: Pick<ResolvedScope, 'context' | 'error'>
+    try {
+      resolved = await resolveScope(host(), 'repo', (m) => orca.log(m))
+    } catch (e) {
+      resolved = { context: emptyContext, error: errMsg(e) }
+    }
+    const focused = resolved.context.worktreePath
+    // Without a focused worktree (a Bot's chat), or when Orca refuses it: where the item was made.
+    const own = item.orphan ? null : (await sourceResolver())(item.lastCwd).openPath
+    if (focused) {
+      const r = await openIn(item, focused, mode)
+      if (r.ok || !r.refused || !own || rootKey(own) === rootKey(focused)) return r.ok ? { ok: true } : { ok: false, reason: r.reason }
+      orca.log(`open ${item.key}: trying the folder it was made in`)
+    }
+    if (!own) return { ok: false, reason: resolved.error ?? 'No workspace focused' }
+    const r = await openIn(item, own, mode)
+    return r.ok ? { ok: true } : { ok: false, reason: r.reason }
+  }
+
+  /** Opens the item's tab in one Orca folder. `refused`: Orca answered no, so no tab was made. */
+  async function openIn(item: Item, worktreePath: string, mode: OpenMode): Promise<OpenResult & { refused?: boolean }> {
     try {
       const split = mode === 'beside' ? 'right' : undefined
       const created = await deps.runCli(tabCreateArgs(item.url, worktreePath, split), cfg.openTimeoutMs, settings.cliPath)
@@ -358,16 +447,19 @@ export function createWorker(deps: WorkerDeps): {
       return { ok: true }
     } catch (e) {
       orca.log(`open failed: ${errMsg(e)}`)
-      return { ok: false, reason: errMsg(e) }
+      return { ok: false, reason: errMsg(e), refused: e instanceof CliError && e.code === 'cli_failed' }
     }
   }
 
+  function checkKey(key: unknown): void {
+    if (typeof key !== 'string' || !key || key.length > MAX_KEY_LEN) throw invalid('invalid key')
+  }
+
+  /** The item in any scope: the panel may show "all". */
   async function findItem(key: string): Promise<Item | null> {
-    if (typeof key !== 'string' || !key || key.length > 500) throw invalid('invalid key')
-    const r = await resolveScope(host(), 'repo', (m) => orca.log(m))
-    if (r.roots.length === 0) return null
+    checkKey(key)
     await waitLoaded()
-    return indexer.query(r.roots).items.find((i) => i.key === key) ?? null
+    return queryAll().items.find((i) => i.key === key) ?? null
   }
 
   async function thumb(key: string): Promise<ThumbResult> {
@@ -384,19 +476,43 @@ export function createWorker(deps: WorkerDeps): {
     return thumbs.store(item, rev, dataUrl)
   }
 
-  /** Serialised: two quick pins must not read the same list and lose one. */
+  /** Serialised: two quick changes must not read the same stored value and lose one. */
+  function serial<T>(run: () => Promise<T>): Promise<T> {
+    const result = writeChain.then(run)
+    writeChain = result.catch(() => {})
+    return result
+  }
+
   function pin(key: string, pinned: boolean): Promise<{ pins: string[] }> {
-    if (typeof key !== 'string' || !key || key.length > 500) throw invalid('invalid key')
-    const run = async (): Promise<{ pins: string[] }> => {
+    checkKey(key)
+    return serial(async () => {
       const rest = (await readPinsStrict()).filter((k) => k !== key)
       const pins = pinned ? [...rest, key].slice(-MAX_PINS) : rest
       await orca.storage.set('pins', pins)
       postChanged()
       return { pins }
-    }
-    const result = pinChain.then(run)
-    pinChain = result.catch(() => {})
-    return result
+    })
+  }
+
+  function hide(key: string, hide: boolean): Promise<{ hidden: string[] }> {
+    checkKey(key)
+    return serial(async () => {
+      const hidden = setHidden(asKeys(await orca.storage.get('hidden')), key, hide)
+      await orca.storage.set('hidden', hidden)
+      postChanged()
+      return { hidden }
+    })
+  }
+
+  function rename(key: string, title: string): Promise<{ ok: boolean }> {
+    checkKey(key)
+    if (typeof title !== 'string') throw invalid('title must be a string')
+    return serial(async () => {
+      const original = (await findItem(key))?.title
+      await orca.storage.set('titles', Object.fromEntries(setTitle(await readTitles(), key, title, original)))
+      postChanged()
+      return { ok: true }
+    })
   }
 
   async function activate(o: OrcaWorkerApi): Promise<void> {
@@ -436,6 +552,14 @@ export function createWorker(deps: WorkerDeps): {
       orca.panels.handle('artifacts.pin', async (input) =>
         pin((input as { key: string })?.key, Boolean((input as { pinned: boolean })?.pinned))
       ),
+      orca.panels.handle('artifacts.hide', (input) => {
+        const i = input as { key: string; hidden: boolean } | undefined
+        return hide(i?.key as string, Boolean(i?.hidden))
+      }),
+      orca.panels.handle('artifacts.rename', (input) => {
+        const i = input as { key: string; title: string } | undefined
+        return rename(i?.key as string, i?.title as string)
+      }),
       orca.events.on('workspace.changed', () => {
         postChanged()
       }),

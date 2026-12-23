@@ -7,6 +7,8 @@
   AV.views = AV.views || {}
 
   var UNTITLED = 'Untitled session'
+  // items no transcript points to share one group with an empty session id
+  var NO_SESSION = 'No transcript'
   var TRAIL_MAX = 4
   var BUCKET_LABEL = { today: 'Today', week: 'This week', older: 'Earlier' }
   var ENTRY = { orca: 'Orca', cli: 'CLI', 'claude-desktop': 'Desktop', 'sdk-cli': 'SDK' }
@@ -49,6 +51,9 @@
       key: item.key,
       kind: item.kind,
       title: item.title || 'Untitled',
+      tip: m.titleTip(item),
+      missing: !!item.missing,
+      hidden: !!vm.showHidden,
       version: m.versionBadge(item),
       time: m.relTime(item.updatedAt, vm.now),
       fullTime: m.fullTime(item.updatedAt),
@@ -100,7 +105,8 @@
       }
       var group = {
         sessionId: g.sessionId,
-        title: (s && s.title) || UNTITLED,
+        title: (s && s.title) || (g.sessionId ? UNTITLED : NO_SESSION),
+        madeIn: (s && s.source) || null,
         entrypoint: (s && s.entrypoint) || '',
         branch: (s && s.gitBranch) || '',
         worktree: wt,
@@ -143,7 +149,8 @@
   }
 
   function branchChip(g) {
-    var label = g.branch || g.worktree
+    // with a source tag (scope "all") the folder name is already there
+    var label = g.branch || (g.madeIn ? '' : g.worktree)
     if (!label) return null
     var b = el('span', 'av-sessions-br' + (g.current ? ' is-cur' : ''))
     b.appendChild(AV.icon('branch', 'xs'))
@@ -180,12 +187,12 @@
 
   function renderRow(row, group, actions) {
     var wrap = el('div', 'av-sessions-it')
-    var li = el('div', 'av-sessions-row av-sessions-' + row.kind + (row.selected ? ' is-sel' : ''))
+    var li = el('div', 'av-sessions-row av-sessions-' + row.kind + (row.selected ? ' is-sel' : '') + (row.missing ? ' is-missing' : '') + (row.hidden ? ' is-hidden' : ''))
     li.tabIndex = 0
     li.dataset.key = row.key
     li.setAttribute('role', 'button')
     li.setAttribute('aria-expanded', row.selected ? 'true' : 'false')
-    li.title = row.title
+    li.title = row.tip
 
     var ic = el('span', 'av-sessions-kind')
     ic.appendChild(AV.icon(row.kind === 'visual' ? 'visual' : 'artifact'))
@@ -197,7 +204,7 @@
     var t = el('span', null, row.time)
     t.title = row.fullTime
     if (row.kind === 'visual') {
-      sub.appendChild(el('span', null, 'Inline visual'))
+      sub.appendChild(row.missing ? AV.missingTag() : el('span', null, 'Inline visual'))
       if (row.file) sub.appendChild(el('code', null, row.file))
       sub.appendChild(t)
     } else {
@@ -220,6 +227,7 @@
     }
 
     var acts = el('div', 'av-sessions-acts')
+    if (row.hidden) acts.appendChild(AV.unhideButton(function () { actions.hide(row.key, false) }))
     if (row.versionCount > 1) {
       var tog = iconBtn('history', row.selected ? 'Hide versions' : 'Show versions', 'av-sessions-tog')
       tog.setAttribute('aria-pressed', row.selected ? 'true' : 'false')
@@ -234,7 +242,7 @@
       e.stopPropagation()
       actions.copy(row.key)
     })
-    acts.appendChild(copy)
+    if (!row.hidden) acts.appendChild(copy)
     var more = iconBtn('more', 'More actions')
     more.setAttribute('aria-haspopup', 'menu')
     more.addEventListener('click', function (e) {
@@ -286,7 +294,7 @@
         rerender(g.sessionId)
       })
     }
-    head.appendChild(avatar())
+    if (g.sessionId) head.appendChild(avatar())
     var info = el('span', 'av-sessions-info')
     var l1 = el('span', 'av-sessions-l1')
     var tt = el('span', 'av-sessions-stitle', g.title)
@@ -295,7 +303,8 @@
     if (g.collapsed) l1.appendChild(el('span', 'av-sessions-cnt', String(g.count)))
     info.appendChild(l1)
     var l2 = el('span', 'av-sessions-l2')
-    var br = branchChip(g)
+    if (g.madeIn) l2.appendChild(AV.sourceTag(g.madeIn))
+    var br = g.madeIn && (g.compact || g.madeIn.name === g.branch) ? null : branchChip(g)
     if (br) l2.appendChild(br)
     var bits = []
     if (!g.compact && !g.collapsed) bits.push(plural(g.count, 'item'))
@@ -340,7 +349,8 @@
       var p = el('button', 'av-sessions-pill')
       p.type = 'button'
       p.dataset.key = it.key
-      p.title = it.title
+      if (it.missing) p.classList.add('is-missing')
+      p.title = M().titleTip(it)
       p.appendChild(el('span', 'av-sessions-pk av-sessions-pk-' + it.kind))
       p.appendChild(el('span', null, it.title))
       p.addEventListener('click', function () {

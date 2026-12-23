@@ -22,7 +22,7 @@ type ScanResult = { failed?: number; cacheWriteError?: string }
 
 function fakeIndexer() {
   const state = {
-    scans: [] as { roots: string[]; finish(changed?: boolean, extra?: ScanResult): void; fail(e: Error): void; signal?: AbortSignal }[],
+    scans: [] as { roots: string[] | null; finish(changed?: boolean, extra?: ScanResult): void; fail(e: Error): void; signal?: AbortSignal }[],
     rev: 1,
     cleared: 0,
     items: [item('claude:a', 'https://claude.ai/code/artifact/a'), item('visual:c/x.html', 'file:///C:/x.html')]
@@ -67,6 +67,9 @@ type SetupOpts = {
   results?: Record<string, unknown>
   thumbIo?: { io?: CaptureIo }
   thumbsDir?: string
+  chatScratchDir?: string
+  /** Text files the worker may read (bot.json). */
+  files?: Record<string, string>
 }
 
 async function setup(opts: SetupOpts = {}) {
@@ -80,7 +83,7 @@ async function setup(opts: SetupOpts = {}) {
     platform: 'linux',
     env: {},
     exists: (p) => existing.has(p),
-    readText: () => null
+    readText: (p) => opts.files?.[p] ?? null
   }
   let killed = 0
   const w = createWorker({
@@ -96,7 +99,8 @@ async function setup(opts: SetupOpts = {}) {
     config: { throttleMs: 20, debounceMs: 30, staleMs: 60_000 },
     pathsEnv,
     thumbsDir: opts.thumbsDir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'worker-thumbs-')),
-    thumbIo: opts.thumbIo
+    thumbIo: opts.thumbIo,
+    chatScratchDir: opts.chatScratchDir ?? path.join(os.tmpdir(), 'no-such-chat-scratch')
   })
   const host = mockHost({
     results: {
@@ -237,12 +241,14 @@ test('open reports a configured CLI path that does not exist, and a .cmd shim, b
 })
 
 test('open failure paths never call the CLI', async () => {
-  const none = await setup({ ctx: null })
+  // made in a folder Orca does not know, so there is nowhere else to open it
+  const query = () => ({ items: [{ ...item('claude:a', 'https://claude.ai/code/artifact/a'), lastCwd: '/tmp/x' }], sessions: {} })
+  const none = await setup({ ctx: null, query })
   const r1 = await none.worker.request('artifacts.open', { key: 'claude:a' })
   assert.deepEqual(r1, { ok: false, reason: 'No workspace focused' })
   assert.equal(none.cliCalls.length, 0)
 
-  const unmatched = await setup({ ctx: { workspaceId: 'zzz', branch: 'nope', displayName: 'nope', terminals: [] } })
+  const unmatched = await setup({ ctx: { workspaceId: 'zzz', branch: 'nope', displayName: 'nope', terminals: [] }, query })
   const r2 = await unmatched.worker.request('artifacts.open', { key: 'claude:a' })
   assert.equal(r2.ok, false)
   assert.match(r2.reason ?? '', /match/)
@@ -629,4 +635,163 @@ test('deactivate during a claude capture: nothing is stored and nothing is poste
   await sleep(60) // negative assertion: settle time for the aborted capture to unwind
   assert.equal(worker.posts.length, before)
   assert.deepEqual(fs.existsSync(dir) ? fs.readdirSync(dir) : [], [])
+})
+
+const BOT = '/home/u/.orca/bots/helper'
+const at = (key: string, lastCwd: string, extra: Partial<Item> = {}): Item => ({
+  ...item(`claude:${key}`, `https://claude.ai/artifact/${key}`), lastCwd, ...extra
+})
+
+test('scope "all" needs no workspace, scans everything and names where items were made', async () => {
+  const items = [at('bot', BOT), at('wt', 'C:/wt/feat/sub'), at('main', 'C:/dev/app'), at('else', '/srv/notes')]
+  const session = { sessionId: 's', cwd: BOT, firstAt: 1, lastAt: 2, transcriptPath: '/t.jsonl' }
+  const { fx, worker } = await setup({
+    ctx: null,
+    query: () => ({ items, sessions: { s: session } }),
+    files: { [`${BOT}/bot.json`]: '{"name":" Demo Bot "}' }
+  })
+  const res = await worker.request('artifacts.list', { scope: 'all' })
+  assert.equal(res.error, undefined)
+  assert.equal(res.scope, 'all')
+  assert.deepEqual(res.items.map((i) => [i.source?.kind, i.source?.name]), [
+    ['bot', 'Demo Bot'],
+    ['folder', 'feat'],
+    ['folder', 'app'], // its workspace is named after the branch ("main"): the folder name says more
+    ['folder', 'notes']
+  ])
+  assert.equal(res.sessions.s.source?.name, 'Demo Bot')
+  assert.equal(fx.state.scans[0].roots, null)
+  fx.state.scans[0].finish()
+  await waitFor(idle(worker.posts))
+  await worker.request('artifacts.list', { scope: 'all' })
+  assert.equal(fx.state.scans.length, 1)
+  await worker.deactivate()
+})
+
+test('scope "all" asked while a repo scan runs is scanned next, and covers the repo too', async () => {
+  const { fx, worker } = await setup()
+  const repo = await worker.request('artifacts.list', { scope: 'repo' })
+  assert.equal(repo.items[0].source, undefined)
+  await worker.request('artifacts.list', { scope: 'all' })
+  fx.state.scans[0].finish()
+  await waitFor(() => fx.state.scans.length === 2)
+  assert.equal(fx.state.scans[1].roots, null)
+  fx.state.scans[1].finish()
+  await waitFor(idle(worker.posts))
+  await worker.request('artifacts.list', { scope: 'repo' })
+  assert.equal(fx.state.scans.length, 2)
+  // back on the repo, a refresh reads only the repo again
+  await worker.request('artifacts.refresh', {})
+  assert.deepEqual(fx.state.scans[2].roots, ['C:/dev/app', 'C:/wt/feat'])
+  await worker.deactivate()
+})
+
+test('open: the focused worktree first; the folder the item was made in without one, or when Orca refuses it', async () => {
+  const items = [at('bot', `${BOT}/sub`), at('wt', 'C:/wt/feat/sub')]
+  const query = () => ({ items, sessions: {} })
+  const targets = (calls: { args: string[] }[]) => calls.map((c) => c.args[5])
+
+  const focused = await setup({ query })
+  assert.deepEqual(await focused.worker.request('artifacts.open', { key: 'claude:bot' }), { ok: true })
+  assert.deepEqual(targets(focused.cliCalls), ['path:C:/dev/app'])
+
+  const none = await setup({ ctx: null, query })
+  assert.deepEqual(await none.worker.request('artifacts.open', { key: 'claude:bot' }), { ok: true })
+  assert.deepEqual(await none.worker.request('artifacts.open', { key: 'claude:wt' }), { ok: true })
+  assert.deepEqual(targets(none.cliCalls), [`path:${BOT}`, 'path:C:/wt/feat'])
+
+  const refused = await setup({ query, runCli: async (args) => {
+    if (args[5] === 'path:C:/dev/app') throw new CliError('cli_failed', 'no window')
+    return {}
+  } })
+  assert.deepEqual(await refused.worker.request('artifacts.open', { key: 'claude:bot' }), { ok: true })
+  assert.deepEqual(targets(refused.cliCalls), ['path:C:/dev/app', `path:${BOT}`])
+
+  // after a timeout the tab may be there already: never open a second one
+  const slow = await setup({ query, runCli: async () => { throw new CliError('cli_timeout', 'timed out') } })
+  assert.deepEqual(await slow.worker.request('artifacts.open', { key: 'claude:bot' }), { ok: false, reason: 'timed out' })
+  assert.equal(slow.cliCalls.length, 1)
+})
+
+test('a visual whose file is gone is listed but never opened', async () => {
+  const gone = at('x', 'C:/dev/app', { key: 'visual:c/x.html', kind: 'visual', url: 'file:///C:/x.html', missing: true })
+  const { worker, cliCalls } = await setup({ query: () => ({ items: [gone], sessions: {} }) })
+  assert.equal((await worker.request('artifacts.list', { scope: 'repo' })).items[0].missing, true)
+  const r = await worker.request('artifacts.open', { key: gone.key })
+  assert.equal(r.ok, false)
+  assert.match(r.reason ?? '', /no longer exists/)
+  assert.equal(cliCalls.length, 0)
+})
+
+test('orphan visuals: only in scope "all", after a scan of everything, while their file exists', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chat-scratch-'))
+  const chat = path.join(dir, 'abcdef0123456789')
+  fs.mkdirSync(path.join(chat, 'node_modules'), { recursive: true })
+  fs.writeFileSync(path.join(chat, 'lone.html'), '<head><title> Lone\n chart &amp; Q&#65;&#x41; </title></head>')
+  fs.writeFileSync(path.join(chat, 'plain.html'), '<p>no title</p>')
+  fs.writeFileSync(path.join(chat, 'known.html'), '<p>a transcript has it</p>')
+  fs.writeFileSync(path.join(chat, 'notes.txt'), 'x')
+  fs.writeFileSync(path.join(chat, 'node_modules', 'deep.html'), '<p/>')
+  const known = at('k', 'C:/dev/app', { key: 'visual:abcdef0123456789/known.html', kind: 'visual' })
+  const { fx, worker, cliCalls } = await setup({ chatScratchDir: dir, query: () => ({ items: [known], sessions: {} }) })
+  try {
+    assert.equal((await worker.request('artifacts.list', { scope: 'all' })).items.length, 1) // not known yet
+    fx.state.scans[0].finish()
+    await waitFor(idle(worker.posts))
+    const orphans = (await worker.request('artifacts.list', { scope: 'all' })).items.filter((i) => i.orphan)
+    assert.deepEqual(orphans.map((i) => i.title).sort(), ['Lone chart & QAA', 'plain'])
+    assert.ok(orphans.every((i) => i.source?.kind === 'none' && i.url.startsWith('file:///')))
+    for (const scope of ['repo', 'worktree'] as const) {
+      assert.deepEqual((await worker.request('artifacts.list', { scope })).items.map((i) => i.key), [known.key])
+    }
+    assert.deepEqual(await worker.request('artifacts.open', { key: orphans[0].key }), { ok: true })
+    assert.equal(cliCalls[0].args[5], 'path:C:/dev/app')
+    fs.rmSync(path.join(chat, 'lone.html'))
+    fs.rmSync(path.join(chat, 'plain.html'))
+    assert.equal((await worker.request('artifacts.list', { scope: 'all' })).items.length, 1)
+  } finally {
+    await worker.deactivate()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('hide keeps a reversible list in storage; the items stay in the answer', async () => {
+  const { worker, host } = await setup()
+  assert.deepEqual(await worker.request('artifacts.hide', { key: 'claude:a', hidden: true }), { hidden: ['claude:a'] })
+  assert.deepEqual(host.data().storage.hidden, ['claude:a'])
+  const res = await worker.request('artifacts.list', { scope: 'repo' })
+  assert.deepEqual(res.hidden, ['claude:a'])
+  assert.equal(res.items.length, 2)
+  assert.deepEqual(await worker.request('artifacts.hide', { key: 'claude:a', hidden: false }), { hidden: [] })
+  await assert.rejects(worker.request('artifacts.hide', { key: '', hidden: true }), /key/)
+  await worker.deactivate()
+})
+
+test('rename shows the new title with the original kept; empty or the original resets', async () => {
+  const { worker, host } = await setup()
+  const first = async () => (await worker.request('artifacts.list', { scope: 'repo' })).items[0]
+  await worker.request('artifacts.rename', { key: 'claude:a', title: '  My\n title ' })
+  assert.deepEqual(host.data().storage.titles, { 'claude:a': 'My title' })
+  assert.deepEqual([(await first()).title, (await first()).originalTitle], ['My title', 'claude:a'])
+  for (const reset of ['', 'claude:a']) {
+    await worker.request('artifacts.rename', { key: 'claude:a', title: 'Again' })
+    await worker.request('artifacts.rename', { key: 'claude:a', title: reset })
+    assert.deepEqual([(await first()).title, (await first()).originalTitle], ['claude:a', undefined])
+  }
+  await assert.rejects(worker.request('artifacts.rename', { key: 'claude:a' } as never), /title/)
+  await worker.deactivate()
+})
+
+test('concurrent hides, renames and pins all persist', async () => {
+  const { worker, host } = await setup()
+  await Promise.all([
+    worker.request('artifacts.hide', { key: 'a', hidden: true }),
+    worker.request('artifacts.rename', { key: 'a', title: 'A' }),
+    worker.request('artifacts.pin', { key: 'a', pinned: true }),
+    worker.request('artifacts.hide', { key: 'b', hidden: true }),
+    worker.request('artifacts.rename', { key: 'b', title: 'B' })
+  ])
+  const { hidden, titles, pins } = host.data().storage
+  assert.deepEqual({ hidden, titles, pins }, { hidden: ['a', 'b'], titles: { a: 'A', b: 'B' }, pins: ['a'] })
+  await worker.deactivate()
 })

@@ -76,7 +76,7 @@ export async function resolveScope(host: ScopeHost, scope: Scope, log?: (msg: st
     }
   }
 
-  const group = scope === 'repo' && current.projectId ? rows.filter((r) => r.projectId === current!.projectId) : [current]
+  const group = scope !== 'worktree' && current.projectId ? rows.filter((r) => r.projectId === current!.projectId) : [current]
   if (!group.includes(current)) group.push(current)
 
   let repoName: string | null = null

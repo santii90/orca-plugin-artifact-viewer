@@ -83,8 +83,6 @@ export function mergeItems(
 
   const out: MergedItem[] = []
   for (const [key, evs] of groups) {
-    const first = evs[0]!
-    if (first.kind === 'visual' && !exists(first.filePath)) continue
     evs.sort((a, b) => a.at - b.at)
     const publishCount = evs.length
     const capped = evs.length > MAX_VERSIONS ? evs.slice(evs.length - MAX_VERSIONS) : evs
@@ -127,6 +125,8 @@ export function mergeItems(
     } else {
       item.filePath = last.filePath
       item.url = pathToFileURL(last.filePath).href
+      // Orca cleans up chat folders: keep the row, the panel greys it out.
+      if (!exists(last.filePath)) item.missing = true
     }
     out.push({ item, cwds })
   }

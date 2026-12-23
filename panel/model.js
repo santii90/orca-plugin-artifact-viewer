@@ -28,20 +28,47 @@
     return kind === 'visual' ? 'Visual' : 'Artifact'
   }
 
+  function sourceName(it) {
+    return (it && it.source && it.source.name) || ''
+  }
+
+  /**
+   * opts: { q, kind, pinsOnly, source (an ItemSource id, '' = any), hidden (keys), showHidden }.
+   * Hidden items are left out; with showHidden they are the only ones shown.
+   */
   function filterItems(items, opts, pins) {
     opts = opts || {}
     var q = String(opts.q || '').trim().toLowerCase()
     var kind = opts.kind || 'all'
     var pinSet = toSet(pins)
+    var hidden = toSet(opts.hidden)
     return (items || []).filter(function (it) {
+      if (hidden.has(it.key) !== !!opts.showHidden) return false
+      if (opts.source && !(it.source && it.source.id === opts.source)) return false
       if (kind !== 'all' && it.kind !== kind) return false
       if (opts.pinsOnly && !pinSet.has(it.key)) return false
       if (!q) return true
-      var hay = [it.title, it.description, it.url, fileName(it.filePath)]
+      var hay = [it.title, it.originalTitle, it.description, it.url, fileName(it.filePath), sourceName(it)]
       for (var i = 0; i < hay.length; i++) {
         if (hay[i] && String(hay[i]).toLowerCase().indexOf(q) >= 0) return true
       }
       return false
+    })
+  }
+
+  /** Choices of the source filter: [{ id, kind, name, count }], Bots first, then by count and name. */
+  function sourceCounts(items) {
+    var byId = new Map()
+    ;(items || []).forEach(function (it) {
+      var s = it.source
+      if (!s) return
+      var c = byId.get(s.id)
+      if (c) c.count++
+      else byId.set(s.id, { id: s.id, kind: s.kind, name: s.name, count: 1 })
+    })
+    var order = { bot: 0, folder: 1, none: 2 }
+    return Array.from(byId.values()).sort(function (a, b) {
+      return order[a.kind] - order[b.kind] || b.count - a.count || a.name.localeCompare(b.name)
     })
   }
 
@@ -50,11 +77,11 @@
     return typeof url === 'string' && /^https:\/\/claude\.ai\/(?:code\/)?artifact\//.test(url)
   }
 
-  /** Pure decision for the main area. Returns { state, message? }. */
-  /** Identity of what the main area shows: scope + focused worktree path. */
+  /** Identity of what the main area shows: scope + focused worktree path ('all' does not depend on it). */
   function settleKey(res) {
     var ctx = (res && res.context) || {}
-    return JSON.stringify([(res && res.scope) || null, ctx.worktreePath || null])
+    var scope = (res && res.scope) || null
+    return JSON.stringify([scope, scope === 'all' ? null : ctx.worktreePath || null])
   }
 
   /**
@@ -70,7 +97,10 @@
     }
   }
 
-  /** o.settled: this response's scope + worktree already had a settled answer (see createSettled). */
+  /**
+   * Pure decision for the main area. Returns { state, message? }.
+   * o.settled: this response's scope + worktree already had a settled answer (see createSettled).
+   */
   function panelState(o) {
     o = o || {}
     var data = o.data
@@ -78,12 +108,13 @@
       if (o.loading) return { state: 'skeleton' }
       return { state: 'error', message: o.requestError || 'No data yet.' }
     }
-    if (!data.context || !data.context.worktreePath) {
+    if (data.scope !== 'all' && (!data.context || !data.context.worktreePath)) {
       return { state: 'no-workspace', message: data.error || 'Focus a workspace to see the artifacts Claude made for it.' }
     }
     var all = data.items || []
     if (all.length === 0) return { state: data.indexing && !o.settled ? 'skeleton' : 'empty-index' }
-    var shown = filterItems(all, { q: o.query, kind: o.kind, pinsOnly: o.pinsOnly }, data.pins)
+    if (!o.showHidden && filterItems(all, { hidden: data.hidden }).length === 0) return { state: 'all-hidden' }
+    var shown = filterItems(all, { q: o.query, kind: o.kind, pinsOnly: o.pinsOnly, source: o.source, hidden: data.hidden, showHidden: o.showHidden }, data.pins)
     if (shown.length === 0) return { state: 'no-results' }
     return { state: 'items' }
   }
@@ -197,15 +228,29 @@
    * Mirrors the worker's 'worktree' scope closely enough to label the scope toggle from a 'repo' answer.
    */
   function countInWorktree(items, sessions, worktreePath) {
-    if (!worktreePath) return 0
+    return countInRoots(items, sessions, worktreePath ? [worktreePath] : [])
+  }
+
+  function countInRoots(items, sessions, roots) {
     sessions = sessions || {}
+    var inside = function (p) { return roots.some(function (r) { return isInside(p, r) }) }
     return (items || []).filter(function (it) {
-      if (isInside(it.lastCwd, worktreePath)) return true
-      return (it.sessionIds || []).some(function (id) {
-        var s = sessions[id]
-        return !!(s && isInside(s.cwd, worktreePath))
-      })
+      if (inside(it.lastCwd)) return true
+      return (it.sessionIds || []).some(function (id) { return !!(sessions[id] && inside(sessions[id].cwd)) })
     }).length
+  }
+
+  /** Counts for the scope toggle that a list answer tells: its own scope and the narrower ones. Hidden items don't count. */
+  function scopeCounts(res) {
+    var items = filterItems(res.items, { hidden: res.hidden })
+    var ctx = res.context || {}
+    var out = {}
+    if (res.scope !== 'worktree' && ctx.worktreePath) {
+      out.worktree = countInWorktree(items, res.sessions, ctx.worktreePath)
+      if (res.scope === 'all') out.repo = countInRoots(items, res.sessions, (ctx.worktrees || []).map(function (w) { return w.path }))
+    }
+    if (res.scope === 'all' || ctx.worktreePath) out[res.scope] = items.length
+    return out
   }
 
   /** Footer status text: { text, tone: 'ok'|'busy'|'err' }. */
@@ -268,7 +313,7 @@
    * - 'error' -> again after 30 s, at most 3 attempts per rev; 'none'/'ready' -> never until the rev changes.
    */
   function thumbNeeded(item, entry, ctx) {
-    if (!item) return false
+    if (!item || item.missing) return false
     ctx = ctx || {}
     var thumb = item.thumb || null
     if (!thumb && item.kind !== 'visual') return false
@@ -425,13 +470,15 @@
       ctx.repoName || null,
       (ctx.worktrees || []).map(function (w) { return [w.path, w.name, w.branch, !!w.current] }),
       (res.pins || []).slice(),
+      (res.hidden || []).slice(),
       (res.items || []).map(function (it) {
         return [it.key, it.title, it.description || null, it.url, it.updatedAt, it.publishCount,
-          it.thumb || null, it.lastCwd, (it.sessionIds || []).join(','), (it.versions || []).length]
+          it.thumb || null, it.lastCwd, (it.sessionIds || []).join(','), (it.versions || []).length,
+          it.originalTitle || null, !!it.missing, it.source ? [it.source.id, it.source.name] : null]
       }),
       Object.keys(sessions).sort().map(function (k) {
         var s = sessions[k] || {}
-        return [k, s.title || null, s.lastAt, s.gitBranch || null, s.entrypoint || null]
+        return [k, s.title || null, s.lastAt, s.gitBranch || null, s.entrypoint || null, sourceName(s)]
       })
     ])
   }
@@ -459,6 +506,11 @@
     browser: '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M10 4v4"/><path d="M2 8h20"/><path d="M6 4v4"/>',
     split: '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M12 3v18"/>',
     branch: '<line x1="6" x2="6" y1="3" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>',
+    pencil: '<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/>',
+    eye: '<path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/>',
+    eyeoff: '<path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/>',
+    bot: '<path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/>',
+    folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
     x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
     alert: '<circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/>',
     sparkles: '<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/>',
@@ -480,7 +532,50 @@
     return svg
   }
 
+  /** Icon + name of the Bot, workspace or folder something was made in. */
+  function sourceTag(source) {
+    var n = document.createElement('span')
+    n.className = 'av-src av-src-' + source.kind
+    n.appendChild(icon(source.kind === 'bot' ? 'bot' : source.kind === 'none' ? 'visual' : 'folder', 'sm'))
+    var t = document.createElement('span')
+    t.textContent = source.name
+    n.appendChild(t)
+    n.title = source.kind === 'bot' ? 'Bot: ' + source.name : source.kind === 'none' ? 'No Claude transcript points to this file' : source.name
+    return n
+  }
+
+  /** "File missing" label of a visual whose HTML file is gone. */
+  function missingTag() {
+    var n = document.createElement('span')
+    n.className = 'av-gone'
+    n.textContent = 'File missing'
+    n.title = 'The HTML file of this visual no longer exists'
+    return n
+  }
+
+  /** The button that brings a hidden item back (hidden view, every view). */
+  function unhideButton(onClick) {
+    var b = document.createElement('button')
+    b.type = 'button'
+    b.className = 'av-btn av-unhide'
+    b.appendChild(icon('eye', 'sm'))
+    b.appendChild(document.createTextNode('Unhide'))
+    b.addEventListener('click', function (e) {
+      e.stopPropagation()
+      onClick()
+    })
+    return b
+  }
+
+  /** Tooltip of an item: its title, and the original one when the user renamed it. */
+  function titleTip(it) {
+    return it.title + (it.originalTitle ? '\nOriginal title: ' + it.originalTitle : '')
+  }
+
   AV.icon = icon
+  AV.sourceTag = sourceTag
+  AV.missingTag = missingTag
+  AV.unhideButton = unhideButton
   AV.model = {
     filterItems: filterItems,
     isClaudeArtifactUrl: isClaudeArtifactUrl,
@@ -489,6 +584,9 @@
     groupBySession: groupBySession,
     dateBucket: dateBucket,
     countInWorktree: countInWorktree,
+    scopeCounts: scopeCounts,
+    sourceCounts: sourceCounts,
+    titleTip: titleTip,
     syncStatus: syncStatus,
     plural: plural,
     relTime: relTime,

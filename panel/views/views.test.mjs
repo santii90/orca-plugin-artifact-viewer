@@ -12,6 +12,7 @@ globalThis.AV = {
     relTime: (ms, now) => Math.round((now - ms) / 3600000) + 'h',
     fullTime: (ms) => new Date(ms).toISOString(),
     hostOf: (u) => new URL(u).host,
+    titleTip: (it) => it.title,
     versionBadge: (it) => (it.publishCount > 1 ? 'v' + it.publishCount : ''),
     dateBucket: (ms, now) => (now - ms < 86400000 ? 'today' : now - ms < 7 * 86400000 ? 'week' : 'older'),
     worktreeLabel: (cwd, wts) => {
@@ -203,4 +204,81 @@ test('sessions: rows carry pin, file and version count; history is numbered newe
   const vis = wt.rows.find((r) => r.kind === 'visual')
   assert.equal(vis.file, 'latency-by-region-7c1e.html')
   assert.equal(vis.pinned, false)
+})
+
+// ---- every view renders the same item states (real model, tiny stand-in for the DOM) ----
+
+function fakeDocument() {
+  class Node {
+    constructor(tag) { this.tag = tag; this.children = []; this.attrs = {}; this.on = {}; this.dataset = {}; this.className = ''; this.title = ''; this.text = '' }
+    appendChild(n) { this.children.push(n); return n }
+    setAttribute(k, v) { this.attrs[k] = String(v); if (k === 'class') this.className = String(v) }
+    addEventListener(type, fn) { this.on[type] = fn }
+    get classList() { return { add: (c) => { this.className += ' ' + c } } }
+    get firstChild() { return this.children[0] ?? null }
+    set textContent(t) { this.children = []; this.text = String(t) }
+    get textContent() { return this.text + this.children.map((c) => c.textContent).join('') }
+    all(cls) { return [...(this.className.split(' ').includes(cls) ? [this] : []), ...this.children.flatMap((c) => c.all(cls))] }
+  }
+  const make = (tag) => new Node(tag)
+  return { createElement: make, createElementNS: (_, tag) => make(tag), createTextNode: (t) => { const n = make('#text'); n.text = t; return n } }
+}
+
+function renderAll(over) {
+  globalThis.window = globalThis
+  globalThis.document = fakeDocument()
+  require('../model.js') // from here on AV.model is the real one
+  require('./list.js')
+  const calls = []
+  const actions = { hide: (...a) => calls.push(['hide', ...a]), open() {}, select() {}, copy() {}, menu() {} }
+  return ['list', 'cards', 'sessions'].map((id) => {
+    const root = document.createElement('div')
+    globalThis.AV.views[id].render(root, vm(over), actions)
+    return { id, root, calls }
+  })
+}
+const bot = { id: 'bot:helper', kind: 'bot', name: 'Demo Bot' }
+const orphan = {
+  ...fixture.items[1], key: 'visual:abcdef0123456789/lone.html', title: 'Lone chart', versions: [], sessionIds: [], lastCwd: '',
+  orphan: true, source: { id: 'none', kind: 'none', name: 'No transcript' }
+}
+
+test('all views: a missing visual is greyed and says so; the others are not', () => {
+  const items = fixture.items.map((i) => (i.kind === 'visual' ? { ...i, missing: true } : i))
+  for (const { id, root } of renderAll({ items, pins: new Set() })) {
+    assert.equal(root.all('is-missing').length, 1, id)
+    assert.deepEqual(root.all('av-gone').map((n) => n.textContent), ['File missing'], id)
+  }
+  for (const { id, root } of renderAll({})) assert.equal(root.all('is-missing').length + root.all('av-gone').length, 0, id)
+})
+
+test('all views: scope "all" shows where items were made; other scopes do not', () => {
+  const sessionsOf = (source) => Object.fromEntries(Object.entries(fixture.sessions).map(([k, s]) => [k, { ...s, source }]))
+  const items = [...fixture.items.map((i) => ({ ...i, source: bot })), orphan]
+  for (const { id, root } of renderAll({ items, sessions: sessionsOf(bot), scope: 'all' })) {
+    const names = new Set(root.all('av-src').map((n) => n.textContent))
+    assert.ok(names.has('Demo Bot'), id)
+    assert.match(root.textContent, /Lone chart/, id)
+    assert.match(root.textContent, /No transcript/, id)
+  }
+  for (const { id, root } of renderAll({})) assert.equal(root.all('av-src').length, 0, id)
+})
+
+test('all views: the hidden view gives every item a way back', () => {
+  for (const { id, root, calls } of renderAll({ items: [fixture.items[2]], showHidden: true })) {
+    const buttons = root.all('av-unhide')
+    assert.equal(buttons.length, 1, id)
+    buttons[0].on.click({ stopPropagation() {} })
+    assert.deepEqual(calls.splice(0), [['hide', fixture.items[2].key, false]], id)
+  }
+  for (const { id, root } of renderAll({})) assert.equal(root.all('av-unhide').length, 0, id)
+})
+
+test('all views: a renamed item keeps its original title in the tooltip', () => {
+  const items = [{ ...fixture.items[2], title: 'My name', originalTitle: 'Found name' }]
+  const tips = (n) => [n.title, ...n.children.flatMap(tips)]
+  for (const { id, root } of renderAll({ items })) {
+    assert.match(root.textContent, /My name/, id)
+    assert.ok(tips(root).some((t) => /Original title: Found name/.test(t)), id)
+  }
 })

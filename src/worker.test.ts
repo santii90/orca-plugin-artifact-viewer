@@ -248,6 +248,18 @@ test('open failure paths never call the CLI', async () => {
   assert.match(r2.reason ?? '', /match/)
   assert.equal(unmatched.cliCalls.length, 0)
 
+  // A path of the other platform is never on this machine.
+  const foreign = process.platform === 'win32' ? '/Users/u/dev/app' : 'C:/dev/app-remote'
+  const remote = await setup({ ctx: { workspaceId: `r1::${foreign}`, branch: 'main', displayName: 'main', terminals: [] } })
+  const r3 = await remote.worker.request('artifacts.open', { key: 'claude:a' })
+  assert.equal(r3.ok, false)
+  assert.match(r3.reason ?? '', /another computer/)
+  assert.equal(remote.cliCalls.length, 0)
+  const listed = await remote.worker.request('artifacts.list', { scope: 'repo' })
+  assert.deepEqual(listed.items, [])
+  assert.equal(listed.context.worktreePath, null)
+  assert.match(listed.error ?? '', /another computer/)
+
   const bad = await setup()
   bad.fx.state.items.push(item('claude:evil', 'https://evil.example/artifact/x'), item('claude:js', 'javascript:alert(1)'))
   for (const key of ['claude:evil', 'claude:js']) {

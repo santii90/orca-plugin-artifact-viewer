@@ -109,6 +109,21 @@ export type ListContext = {
   worktrees: WorktreeRef[]
 }
 
+/** A version as sent to the panel. */
+export type ListVersion = Pick<ItemVersion, 'at' | 'sessionId' | 'action'>
+
+/** A chat's publishes of one item: how many, and what the first one did. */
+export type SessionVersions = { count: number; action: ItemVersion['action'] }
+
+/** An item as sent to the panel: what it reads, with the newest versions only. */
+export type ListItem = Omit<Item, 'firstSeenAt' | 'versions'> & {
+  versions: ListVersion[]
+  /** Set when versions were left out: the full counts of the chats that lost some, by session id. */
+  sessionVersions?: Record<string, SessionVersions>
+}
+
+export type ListSession = Omit<SessionRef, 'firstAt' | 'transcriptPath'>
+
 export type ListResponse = {
   /** Increases whenever the index changes; panels re-request on `artifacts.changed`. */
   rev: number
@@ -117,9 +132,13 @@ export type ListResponse = {
   scope: Scope
   context: ListContext
   /** Sorted by updatedAt desc. Only items whose sessions' cwd lies inside a scoped worktree; every item for 'all'. */
-  items: Item[]
+  items: ListItem[]
   /** Referenced by Item.sessionIds. */
-  sessions: Record<string, SessionRef>
+  sessions: Record<string, ListSession>
+  /** Older items left out to keep the answer within Orca's size limit (hidden ones not counted). */
+  omitted?: number
+  /** True when the focused workspace is on another computer. */
+  remote?: boolean
   pins: string[]
   /** Keys the user hid. Their items stay in `items`; the panel leaves them out, or shows only them. */
   hidden: string[]
@@ -129,7 +148,12 @@ export type ListResponse = {
 }
 
 export type OpenTarget = 'orca'
-export type OpenResult = { ok: boolean; reason?: string }
+export type OpenResult = {
+  ok: boolean
+  reason?: string
+  /** Name of the folder the tab opened in, when it is not the focused one. */
+  openedIn?: string
+}
 /** How `artifacts.open` shows the item: a new tab, or a split pane to the right of the current one. */
 export type OpenMode = 'tab' | 'beside'
 

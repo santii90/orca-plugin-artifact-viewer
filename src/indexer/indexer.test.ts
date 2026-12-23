@@ -1130,3 +1130,17 @@ test('Artifact tool: an update with no title keeps the earlier title; an untitle
     cleanup(c)
   }
 })
+
+test('scan reports each file that changed the index, and query already sees its items', async () => {
+  const c = mk()
+  try {
+    for (const slug of ['One', 'Two']) write(c, `${slug}.jsonl`, [toolUse(slug, {}), result(slug, pub(slug))])
+    const seen: number[] = []
+    await c.ix.scan(null, undefined, () => seen.push(c.ix.query(null).items.length))
+    assert.deepEqual(seen, [1, 2])
+    await c.ix.scan(null, undefined, () => seen.push(-1)) // nothing new
+    assert.deepEqual(seen, [1, 2])
+  } finally {
+    cleanup(c)
+  }
+})

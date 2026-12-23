@@ -11,7 +11,7 @@ declare module 'orca' {
     'artifacts.refresh': { input: { full?: boolean }; output: { started: boolean; reason?: string } }
     /**
      * Opens the item in a new tab of Orca's embedded browser: in the focused worktree, or in the folder of
-     * the Bot or workspace that made it when none is focused or Orca refuses that one.
+     * the Bot or workspace that made it when none is focused or Orca refuses that one (`openedIn` names it).
      */
     'artifacts.open': { input: { key: string; mode?: OpenMode }; output: OpenResult }
     /** Pins or unpins an item; answers the full pin list. */
@@ -26,7 +26,7 @@ declare module 'orca' {
     'artifacts.thumbStore': { input: { key: string; rev: string; dataUrl: string }; output: { ok: boolean; reason?: string } }
   }
   interface PluginPanelEvents {
-    /** Index, pins, hidden items or titles changed, or the focused workspace changed: re-request `artifacts.list`. */
+    /** Index (also now and then during a long scan), pins, hidden items or titles changed, or the focused workspace changed: re-request `artifacts.list`. */
     'artifacts.changed': { rev: number; indexing: boolean }
   }
 }

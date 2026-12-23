@@ -282,3 +282,22 @@ test('all views: a renamed item keeps its original title in the tooltip', () => 
     assert.ok(tips(root).some((t) => /Original title: Found name/.test(t)), id)
   }
 })
+
+test('sessions: versions left out by the worker still count, in the row and in the trail', () => {
+  globalThis.window = globalThis
+  globalThis.document = fakeDocument()
+  sessions.collapsed.clear()
+  const key = 'claude:Cnv4sDemoSlug0000000001'
+  const item = {
+    ...fixture.items[0], publishCount: 9, versions: fixture.items[0].versions.slice(-4),
+    sessionVersions: { 's-wt-1': { count: 6, action: 'update' }, 's-main-1': { count: 3, action: 'create' } }
+  }
+  const v = vm({ items: [item], selectedKey: key })
+  const rows = Object.fromEntries(sessions.layout(v).groups.map((g) => [g.sessionId, g.rows[0]]))
+  assert.deepEqual([rows['s-wt-1'].updates, rows['s-main-1'].updates, rows['s-main-1'].firstAction], [6, 3, 'create'])
+  assert.equal(rows['s-wt-1'].versionCount, 9)
+  const root = document.createElement('div')
+  sessions.view.render(root, v, { select() {}, open() {}, copy() {}, menu() {}, hide() {} })
+  assert.match(root.textContent, /6 updates/)
+  assert.match(root.textContent, /\+ 5 earlier versions/)
+})

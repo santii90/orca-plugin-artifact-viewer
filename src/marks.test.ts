@@ -1,5 +1,5 @@
 import { test, assert } from 'orca/testing'
-import { applyTitles, asKeys, asTitles, cleanTitle, MAX_HIDDEN, MAX_TITLE_LEN, MAX_TITLES, setHidden, setTitle } from './marks.ts'
+import { applyTitles, asKeys, asTitles, cleanTitle, MAX_HIDDEN, MAX_TITLE_LEN, MAX_TITLES, MAX_TITLES_BYTES, setHidden, setTitle } from './marks.ts'
 import type { Item } from './types.ts'
 
 const it = (key: string, title: string): Item => ({
@@ -37,4 +37,14 @@ test('setTitle sets, resets on empty or the original, and is capped; applyTitles
   assert.deepEqual([next.size, next.has('k0'), next.get('new')], [MAX_TITLES, false, 'T'])
   const out = applyTitles([it('a', 'Old'), it('b', 'B')], one)
   assert.deepEqual(out.map((i) => [i.title, i.originalTitle]), [['New', 'Old'], ['B', undefined]])
+})
+
+test('setTitle keeps the stored value under 256 KiB of UTF-8; the oldest go and the newest stays', () => {
+  const long = '漢'.repeat(MAX_TITLE_LEN) // 600 bytes
+  const full = new Map(Array.from({ length: 1000 }, (_, i) => [`claude:${i}`, long] as [string, string]))
+  const next = setTitle(full, 'claude:new', long)
+  const size = Buffer.byteLength(JSON.stringify(Object.fromEntries(next)))
+  assert.ok(size <= MAX_TITLES_BYTES && MAX_TITLES_BYTES < 256 * 1024, `${size} bytes`)
+  assert.ok(size > MAX_TITLES_BYTES - 1024, `${size} bytes`)
+  assert.deepEqual([next.get('claude:new'), next.has('claude:0'), next.has('claude:999')], [long, false, true])
 })

@@ -109,7 +109,8 @@
       return { state: 'error', message: o.requestError || 'No data yet.' }
     }
     if (data.scope !== 'all' && (!data.context || !data.context.worktreePath)) {
-      return { state: 'no-workspace', message: data.error || 'Focus a workspace to see the artifacts Claude made for it.' }
+      var title = data.remote ? 'Workspace on another computer' : 'No workspace'
+      return { state: 'no-workspace', title: title, message: data.error || 'Focus a workspace to see the artifacts Claude made for it.' }
     }
     var all = data.items || []
     if (all.length === 0) return { state: data.indexing && !o.settled ? 'skeleton' : 'empty-index' }
@@ -245,11 +246,12 @@
     var items = filterItems(res.items, { hidden: res.hidden })
     var ctx = res.context || {}
     var out = {}
-    if (res.scope !== 'worktree' && ctx.worktreePath) {
+    // An answer with older items left out cannot count the narrower scopes.
+    if (res.scope !== 'worktree' && ctx.worktreePath && !res.omitted) {
       out.worktree = countInWorktree(items, res.sessions, ctx.worktreePath)
       if (res.scope === 'all') out.repo = countInRoots(items, res.sessions, (ctx.worktrees || []).map(function (w) { return w.path }))
     }
-    if (res.scope === 'all' || ctx.worktreePath) out[res.scope] = items.length
+    if (res.scope === 'all' || ctx.worktreePath) out[res.scope] = items.length + (res.omitted || 0)
     return out
   }
 
@@ -464,6 +466,7 @@
     return JSON.stringify([
       res.scope || null,
       res.error || null,
+      res.omitted || 0,
       (res.items || []).length === 0 ? !!res.indexing && !settled : null,
       ctx.worktreePath || null,
       ctx.worktreeName || null,

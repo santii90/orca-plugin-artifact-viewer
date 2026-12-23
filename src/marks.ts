@@ -5,6 +5,8 @@ import type { Item } from './types.ts'
 export const MAX_HIDDEN = 2000
 export const MAX_TITLES = 2000
 export const MAX_TITLE_LEN = 200
+/** UTF-8 bytes of the stored titles; Orca refuses a stored value over 256 KiB. */
+export const MAX_TITLES_BYTES = 240 * 1024
 export const MAX_KEY_LEN = 500
 
 const validKey = (k: unknown): k is string => typeof k === 'string' && k.length > 0 && k.length <= MAX_KEY_LEN
@@ -44,9 +46,15 @@ export function setTitle(titles: Map<string, string>, key: string, title: string
   next.delete(key)
   const t = cleanTitle(title)
   if (t && t !== original) next.set(key, t)
-  for (const k of next.keys()) {
-    if (next.size <= MAX_TITLES) break
-    next.delete(k) // insertion order: the oldest rename goes first
+  // Bytes of each `"key":"title",` in the stored JSON.
+  const cost = (k: string, v: string): number => Buffer.byteLength(JSON.stringify(k)) + Buffer.byteLength(JSON.stringify(v)) + 2
+  let size = 1
+  for (const [k, v] of next) size += cost(k, v)
+  // Insertion order: the oldest renames go first, so the newest one is always kept.
+  for (const [k, v] of next) {
+    if (next.size <= MAX_TITLES && size <= MAX_TITLES_BYTES) break
+    next.delete(k)
+    size -= cost(k, v)
   }
   return next
 }

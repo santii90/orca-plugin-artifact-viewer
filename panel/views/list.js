@@ -28,7 +28,7 @@
 
   function sessionTitle(vm, id) {
     var s = vm.sessions && vm.sessions[id]
-    return (s && s.title) || (id ? 'Session ' + id.slice(0, 8) : 'Unknown session')
+    return (s && s.title) || (id ? 'Session ' + id.slice(0, 8) : 'No transcript')
   }
 
   var ENTRY = { orca: 'in Orca', cli: 'CLI', 'claude-desktop': 'Desktop', 'sdk-cli': 'SDK' }
@@ -36,6 +36,11 @@
   /** Second line of the selected row: session · source, then file name / host and branch. */
   function buildSub(item, vm) {
     var sub = el('span', 'av-list-sub')
+    if (item.source) sub.appendChild(AV.sourceTag(item.source))
+    if (item.orphan) {
+      sub.appendChild(el('code', null, M.fileName(item.filePath)))
+      return sub
+    }
     var ids = item.sessionIds || []
     var lastId = ids[ids.length - 1]
     var ls = lastId && vm.sessions && vm.sessions[lastId]
@@ -66,6 +71,7 @@
       img.src = tu
       d.appendChild(img)
     }
+    if (item.originalTitle) d.appendChild(el('div', 'av-list-orig', 'Original title: ' + item.originalTitle))
     if (item.description) d.appendChild(el('div', 'av-list-desc', item.description))
     var vers = (item.versions || []).slice(-4)
     if (vers.length > 1 || item.publishCount > 1) {
@@ -92,7 +98,7 @@
   function buildItem(item, vm, actions) {
     var key = item.key
     var selected = vm.selectedKey === key
-    var wrap = el('div', 'av-list-item' + (selected ? ' is-sel' : ''))
+    var wrap = el('div', 'av-list-item' + (selected ? ' is-sel' : '') + (item.missing ? ' is-missing' : '') + (vm.showHidden ? ' is-hidden' : ''))
     wrap.setAttribute('data-key', key)
     wrap.setAttribute('role', 'listitem')
 
@@ -100,12 +106,18 @@
     row.type = 'button'
     row.setAttribute('data-key', key)
     row.setAttribute('aria-expanded', selected ? 'true' : 'false')
-    row.title = item.title
+    row.title = M.titleTip(item)
     var kind = el('span', 'av-list-kind ' + (item.kind === 'visual' ? 'av-kind-visual' : 'av-kind-claude'))
     kind.appendChild(AV.icon(item.kind === 'visual' ? 'visual' : 'artifact'))
     var body = el('span', 'av-list-body')
     body.appendChild(el('span', 'av-list-title', item.title))
     if (selected) body.appendChild(buildSub(item, vm))
+    else if (item.source) {
+      row.classList.add('is-two')
+      var made = el('span', 'av-list-sub')
+      made.appendChild(AV.sourceTag(item.source))
+      body.appendChild(made)
+    }
     row.appendChild(kind)
     row.appendChild(body)
     // pinned items already sit in the Pinned group when grouping by date
@@ -113,6 +125,7 @@
       var pm = AV.icon('pin', 'sm', 'av-icon-filled av-list-pin')
       row.appendChild(pm)
     }
+    if (item.missing) row.appendChild(AV.missingTag())
     var vb = M.versionBadge(item)
     if (vb) {
       var vbe = el('span', 'av-list-ver', vb)
@@ -147,8 +160,11 @@
     wrap.appendChild(row)
 
     var acts = el('div', 'av-list-acts')
-    if (item.kind === 'claude' && vm.canOpenExternal) acts.appendChild(iconBtn('external', 'Open in external browser', function () { actions.openExternal(key) }))
-    acts.appendChild(iconBtn('copy', item.kind === 'claude' ? 'Copy link' : 'Copy file path', function () { actions.copy(key) }))
+    if (vm.showHidden) acts.appendChild(AV.unhideButton(function () { actions.hide(key, false) }))
+    else {
+      if (item.kind === 'claude' && vm.canOpenExternal) acts.appendChild(iconBtn('external', 'Open in external browser', function () { actions.openExternal(key) }))
+      acts.appendChild(iconBtn('copy', item.kind === 'claude' ? 'Copy link' : 'Copy file path', function () { actions.copy(key) }))
+    }
     var more = iconBtn('more', 'More actions', function (b) { actions.menu(key, b) })
     more.setAttribute('aria-haspopup', 'menu')
     acts.appendChild(more)

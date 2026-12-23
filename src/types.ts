@@ -30,6 +30,17 @@ export type SessionRef = {
   lastAt: number
   /** Absolute path of the transcript file. */
   transcriptPath: string
+  /** Scope 'all' only: the Bot, workspace or folder the session ran in. */
+  source?: ItemSource
+}
+
+/** Where an item was made. `id` tells apart two sources that share a name. */
+export type ItemSource = {
+  id: string
+  /** 'bot': cwd under ~/.orca/bots/<folder>. 'folder': a workspace or any other folder. 'none': no transcript says. */
+  kind: 'bot' | 'folder' | 'none'
+  /** Bot name (from the folder's bot.json), or the workspace / folder name. */
+  name: string
 }
 
 export type Item = {
@@ -40,7 +51,10 @@ export type Item = {
   url: string
   /** visual only: absolute path of the HTML file. */
   filePath?: string
+  /** The title shown: the user's own when they renamed the item in the panel. */
   title: string
+  /** The title as found, when `title` is the user's own. */
+  originalTitle?: string
   /** claude: the publish `description` input when given. */
   description?: string
   /** claude: Artifact type URL when created from a type (deck, doc, dashboard...). */
@@ -55,6 +69,12 @@ export type Item = {
   lastCwd: string
   /** Rev token of the stored preview thumbnail (absent = none yet). Changes when a newer one is stored. */
   thumb?: string
+  /** visual only: the HTML file is gone (e.g. Orca cleaned up the chat's folder). Listed greyed, never opened. */
+  missing?: boolean
+  /** visual only, scope 'all' only: found in Orca's chat-scratch folder, but no transcript points to it. */
+  orphan?: boolean
+  /** Scope 'all' only: where the item was made, from `lastCwd`. */
+  source?: ItemSource
 }
 
 /** Answer of `artifacts.thumb`. */
@@ -77,14 +97,15 @@ export type WorktreeRef = {
   current: boolean
 }
 
-export type Scope = 'repo' | 'worktree'
+/** 'repo' (default) and 'worktree' follow the focused workspace; 'all' is every transcript, no workspace needed. */
+export type Scope = 'repo' | 'worktree' | 'all'
 
 export type ListContext = {
   /** Null when no workspace is focused or it could not be resolved to a local path. */
   worktreePath: string | null
   worktreeName: string | null
   repoName: string | null
-  /** Worktrees considered for the requested scope (one for 'worktree'). */
+  /** Worktrees considered for the requested scope (one for 'worktree'; 'all' lists the focused repo's). */
   worktrees: WorktreeRef[]
 }
 
@@ -95,11 +116,13 @@ export type ListResponse = {
   indexing: boolean
   scope: Scope
   context: ListContext
-  /** Sorted by updatedAt desc. Only items whose sessions' cwd lies inside a scoped worktree. */
+  /** Sorted by updatedAt desc. Only items whose sessions' cwd lies inside a scoped worktree; every item for 'all'. */
   items: Item[]
   /** Referenced by Item.sessionIds. */
   sessions: Record<string, SessionRef>
   pins: string[]
+  /** Keys the user hid. Their items stay in `items`; the panel leaves them out, or shows only them. */
+  hidden: string[]
   lastIndexedAt: number | null
   /** Human-readable problem to show in the panel (e.g. no workspace, projects dir missing). */
   error?: string

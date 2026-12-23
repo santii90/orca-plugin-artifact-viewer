@@ -231,7 +231,7 @@ test('visual directive: only assistant text counts, not fences/inline code/think
   }
 })
 
-test('visual: title defaults to file name; pending until the scratch dir appears; missing file dropped', async () => {
+test('visual: title defaults to file name; pending until the scratch dir appears; a missing file stays, marked', async () => {
   const c = mk()
   try {
     fs.writeFileSync(path.join(c.scratch, 'late.html'), '<p/>')
@@ -241,12 +241,12 @@ test('visual: title defaults to file name; pending until the scratch dir appears
     append(c, 's.jsonl', [scratchAtt(c.scratch)])
     await c.ix.scan([ROOT])
     const items = c.ix.query([ROOT]).items
-    assert.deepEqual(items.map((i) => i.title), ['late'])
-    // a missing file shows up once it exists (existence checked at query time)
+    assert.deepEqual(items.map((i) => [i.title, i.missing]), [['late', undefined], ['gone', true]])
+    // existence is checked at query time
     fs.writeFileSync(path.join(c.scratch, 'gone.html'), '<p/>')
-    assert.equal(c.ix.query([ROOT]).items.length, 2)
+    assert.deepEqual(c.ix.query([ROOT]).items.map((i) => i.missing), [undefined, undefined])
     fs.rmSync(path.join(c.scratch, 'late.html'))
-    assert.equal(c.ix.query([ROOT]).items.length, 1)
+    assert.deepEqual(c.ix.query([ROOT]).items.map((i) => i.missing), [true, undefined])
   } finally {
     cleanup(c)
   }
@@ -346,6 +346,28 @@ test('query scopes by root cwd; prefix-dir collisions resolved; subfolders and n
     const c2 = new Indexer({ cacheFile: path.join(c.tmp, 'c2.json'), projectsDirs: [c.projects], log: () => {} })
     await c2.scan([ROOT])
     assert.deepEqual(c2.query([ROOT]).items.map((i) => i.key).sort(), ['claude:MineSlug', 'claude:SubSlug'])
+  } finally {
+    cleanup(c)
+  }
+})
+
+test('null roots scan and query every project folder; a deleted one is pruned', async () => {
+  const c = mk()
+  try {
+    const other = path.join(c.projects, encodeProjectDir('/srv/elsewhere'))
+    fs.mkdirSync(other)
+    write(c, 'a.jsonl', [toolUse('t1', {}), result('t1', pub('Here'))])
+    const there = { cwd: '/srv/elsewhere', sid: 'sess-2' }
+    fs.writeFileSync(path.join(other, 'b.jsonl'), jl([toolUse('t2', {}, there), result('t2', pub('There'), there)]))
+    const keys = (roots: string[] | null) => c.ix.query(roots).items.map((i) => i.key).sort()
+    await c.ix.scan([ROOT])
+    assert.deepEqual(keys(null), ['claude:Here'])
+    await c.ix.scan(null)
+    assert.deepEqual(keys(null), ['claude:Here', 'claude:There'])
+    assert.deepEqual(keys([ROOT]), ['claude:Here'])
+    fs.rmSync(other, { recursive: true })
+    await c.ix.scan(null)
+    assert.deepEqual(keys(null), ['claude:Here'])
   } finally {
     cleanup(c)
   }

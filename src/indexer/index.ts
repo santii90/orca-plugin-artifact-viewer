@@ -54,14 +54,15 @@ export class Indexer {
     this._rev++
   }
 
-  scan(roots: string[], signal?: AbortSignal): Promise<ScanResult> {
+  /** `roots` null = every project folder (scope "all"). */
+  scan(roots: string[] | null, signal?: AbortSignal): Promise<ScanResult> {
     // Serialize scans: they mutate shared state.
     const run = this.chain.then(() => this.doScan(roots, signal))
     this.chain = run.catch(() => {})
     return run
   }
 
-  private async listFiles(roots: string[]): Promise<{ files: string[]; dirs: string[]; failed: number }> {
+  private async listFiles(roots: string[] | null): Promise<{ files: string[]; dirs: string[]; failed: number }> {
     const files: string[] = []
     const dirs: string[] = []
     let failed = 0
@@ -78,7 +79,7 @@ export class Indexer {
         continue
       }
       for (const d of entries) {
-        if (!d.isDirectory() || !dirMatchesAnyRoot(d.name, roots)) continue
+        if (!d.isDirectory() || (roots && !dirMatchesAnyRoot(d.name, roots))) continue
         const dir = path.join(pd, d.name)
         let inner: fs.Dirent[]
         try {
@@ -99,7 +100,7 @@ export class Indexer {
     return this.opts.projectsDirs.some((d) => isInsideRoot(p, d))
   }
 
-  private async doScan(roots: string[], signal?: AbortSignal): Promise<ScanResult> {
+  private async doScan(roots: string[] | null, signal?: AbortSignal): Promise<ScanResult> {
     let changed = false
     let filesRead = 0
     let failed = 0
@@ -120,7 +121,7 @@ export class Indexer {
       } else if (
         !dirSet.has(parent) &&
         projNorm.includes(normalizePath(path.dirname(parent))) &&
-        dirMatchesAnyRoot(path.basename(parent), roots) &&
+        (!roots || dirMatchesAnyRoot(path.basename(parent), roots)) &&
         !(await dirExists(parent))
       ) {
         // The whole project dir is gone.
@@ -166,7 +167,8 @@ export class Indexer {
     return res
   }
 
-  query(roots: string[]): { items: Item[]; sessions: Record<string, SessionRef> } {
+  /** `roots` null = every indexed item (scope "all"). */
+  query(roots: string[] | null): { items: Item[]; sessions: Record<string, SessionRef> } {
     const files: Record<string, FileState> = {}
     for (const [p, st] of Object.entries(this.data.files)) if (this.underProjects(p)) files[p] = st
     const merged = mergeItems(files)
@@ -174,7 +176,7 @@ export class Indexer {
     const items: Item[] = []
     const sessions: Record<string, SessionRef> = {}
     for (const m of merged) {
-      if (!m.cwds.some((c) => isInsideAnyRoot(c, roots))) continue
+      if (roots && !m.cwds.some((c) => isInsideAnyRoot(c, roots))) continue
       items.push(m.item)
       for (const sid of m.item.sessionIds) {
         const s = allSessions[sid]

@@ -71,6 +71,7 @@ button.av-sessions-head:hover { background: var(--av-accent); color: var(--av-ac
 .av-sessions-acts { flex: none; display: none; gap: 1px; }
 .av-sessions-row:hover .av-sessions-acts, .av-sessions-row:focus-within .av-sessions-acts, .av-sessions-row.is-menu .av-sessions-acts { display: flex; }
 .av-sessions-row:hover .av-sessions-pinmark, .av-sessions-row:focus-within .av-sessions-pinmark { display: none; }
+.av-sessions-row.is-hidden .av-sessions-acts { display: flex; }
 .av-sessions-acts .av-iconbtn { color: inherit; opacity: .75; }
 .av-sessions-acts .av-iconbtn:hover, .av-sessions-acts .av-iconbtn[aria-expanded="true"], .av-sessions-acts .av-iconbtn[aria-pressed="true"] { opacity: 1; background: color-mix(in oklab, var(--av-fg) 10%, transparent); }
 

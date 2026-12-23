@@ -6,6 +6,7 @@
   var $ = function (id) { return document.getElementById(id) }
   var VIEW_ORDER = ['list', 'cards', 'sessions']
   var VIEW_LABELS = { list: 'List', cards: 'Cards', sessions: 'Sessions' }
+  var SCOPES = ['repo', 'worktree', 'all']
   var STORE = 'av.prefs'
   // Scope + worktree pairs that already had a settled answer: rescans then keep the empty state.
   var settled = M.createSettled()
@@ -14,30 +15,35 @@
     view: 'list',
     scope: 'repo',
     kind: 'all',
+    // scope 'all': show only what one Bot, workspace or folder made ({ id, name }), or null
+    source: null,
     groupBy: 'date',
     q: '',
     pinsOnly: false,
+    // show only the hidden items, each with a way back
+    showHidden: false,
     data: null,
     loading: true,
     requestError: '',
     selectedKey: null,
     refreshing: false,
     // last known item count per scope, for the scope toggle; reset when the worktree changes
-    scopeCounts: { repo: null, worktree: null },
+    scopeCounts: { repo: null, worktree: null, all: null },
     countsFor: null
   }
 
   try {
     var saved = JSON.parse(localStorage.getItem(STORE) || '{}')
     if (VIEW_ORDER.indexOf(saved.view) >= 0) state.view = saved.view
-    if (saved.scope === 'repo' || saved.scope === 'worktree') state.scope = saved.scope
+    if (SCOPES.indexOf(saved.scope) >= 0) state.scope = saved.scope
     if (['all', 'claude', 'visual'].indexOf(saved.kind) >= 0) state.kind = saved.kind
+    if (saved.source && typeof saved.source.id === 'string' && typeof saved.source.name === 'string') state.source = { id: saved.source.id, name: saved.source.name }
     if (saved.groupBy === 'date' || saved.groupBy === 'session') state.groupBy = saved.groupBy
   } catch (e) {}
 
   function persist() {
     try {
-      localStorage.setItem(STORE, JSON.stringify({ view: state.view, scope: state.scope, kind: state.kind, groupBy: state.groupBy }))
+      localStorage.setItem(STORE, JSON.stringify({ view: state.view, scope: state.scope, kind: state.kind, source: state.source, groupBy: state.groupBy }))
     } catch (e) {}
   }
 
@@ -54,12 +60,23 @@
 
   // ---- toast ----
   var toastTimer
-  function toast(text) {
+  /** action: optional { label, run }, shown as a button; the toast then stays longer. */
+  function toast(text, action) {
     var t = $('av-toast')
-    t.textContent = text
+    t.textContent = ''
+    t.appendChild(el('span', null, text))
+    if (action) {
+      var b = el('button', 'av-btn', action.label)
+      b.type = 'button'
+      b.addEventListener('click', function () {
+        t.hidden = true
+        action.run()
+      })
+      t.appendChild(b)
+    }
     t.hidden = false
     clearTimeout(toastTimer)
-    toastTimer = setTimeout(function () { t.hidden = true }, 3500)
+    toastTimer = setTimeout(function () { t.hidden = true }, action ? 7000 : 3500)
   }
 
   // ---- data ----
@@ -177,7 +194,7 @@
       state.loading = false
       if (res && Array.isArray(res.items) && Array.isArray(res.pins) && res.context) {
         var prevPath = state.data && state.data.context && state.data.context.worktreePath
-        if (prevPath && prevPath !== res.context.worktreePath) state.selectedKey = null
+        if (res.scope !== 'all' && prevPath && prevPath !== res.context.worktreePath) state.selectedKey = null
         // The worker re-announces the list whenever any transcript grows; skip the full
         // re-render (and its visible blink) when nothing the panel shows has changed.
         settled.note(res)
@@ -211,15 +228,9 @@
     var wp = res.context.worktreePath
     if (state.countsFor !== wp) {
       state.countsFor = wp
-      state.scopeCounts = { repo: null, worktree: null }
+      state.scopeCounts = { repo: null, worktree: null, all: state.scopeCounts.all }
     }
-    if (!wp) return
-    if (res.scope === 'repo') {
-      state.scopeCounts.repo = res.items.length
-      state.scopeCounts.worktree = M.countInWorktree(res.items, res.sessions, wp)
-    } else if (res.scope === 'worktree') {
-      state.scopeCounts.worktree = res.items.length
-    }
+    Object.assign(state.scopeCounts, M.scopeCounts(res))
   }
 
   var changedTimer
@@ -260,6 +271,7 @@
   }
 
   function showCopyDialog(text, label) {
+    closeRename()
     closeCopyDialog()
     var d = el('div', 'av-copydlg')
     d.setAttribute('role', 'dialog')
@@ -313,6 +325,8 @@
   /** mode: 'beside' (default: a split pane to the right of the current one) or 'tab' (a new tab). */
   function open(key, mode) {
     if (!hasPlugin()) return
+    var it = itemByKey(key)
+    if (it && it.missing) return toast('The file of this visual no longer exists')
     var input = { key: key, mode: mode === 'tab' ? 'tab' : 'beside' }
     api.plugin.request('artifacts.open', input).then(function (r) {
       if (!r || !r.ok) toast((r && r.reason) || 'Could not open that item')
@@ -355,6 +369,130 @@
   function select(key) {
     state.selectedKey = key
     render()
+  }
+
+  // ---- hide / bring back ----
+  function isHidden(key) {
+    return !!(state.data && (state.data.hidden || []).indexOf(key) >= 0)
+  }
+
+  function setHiddenKeys(keys) {
+    state.data.hidden = keys
+    updateScopeCounts(state.data)
+    render()
+  }
+
+  var ROWS = '.av-list-row, .av-cards-card, .av-sessions-row'
+  function rowNodes() { return Array.prototype.slice.call($('av-root').querySelectorAll(ROWS)) }
+
+  /** Only the plugin's own list of hidden keys changes; no file or artifact is touched. */
+  function hide(key, hidden) {
+    if (!state.data || !hasPlugin()) return
+    var before = state.data.hidden || []
+    var next = before.filter(function (k) { return k !== key })
+    if (hidden) next.push(key)
+    if (state.selectedKey === key) state.selectedKey = null
+    // The row goes away: keep the keyboard on the one that takes its place.
+    var at = rowNodes().findIndex(function (n) { return n.contains(document.activeElement) })
+    setHiddenKeys(next)
+    if (at >= 0) {
+      var rows = rowNodes()
+      if (rows.length) rows[Math.min(at, rows.length - 1)].focus({ preventScroll: true })
+    }
+    api.plugin.request('artifacts.hide', { key: key, hidden: hidden }).then(function (r) {
+      if (r && Array.isArray(r.hidden) && state.data) setHiddenKeys(r.hidden)
+      toast(hidden ? 'Hidden from the list' : 'Back in the list', { label: 'Undo', run: function () { hide(key, !hidden) } })
+    }).catch(function (err) {
+      if (state.data) setHiddenKeys(before)
+      toast((hidden ? 'Could not hide that item: ' : 'Could not bring that item back: ') + errMsg(err, 'unknown error'))
+    })
+  }
+
+  function setShowHidden(on) {
+    state.showHidden = on
+    state.selectedKey = null
+    render()
+    $('av-scroll').scrollTop = 0
+  }
+
+  // ---- rename ----
+  var renameDlg = null
+  function closeRename(refocusKey) {
+    if (!renameDlg) return
+    renameDlg.remove()
+    renameDlg = null
+    if (!refocusKey) return
+    var row = rowNodes().filter(function (n) { return n.getAttribute('data-key') === refocusKey })[0]
+    if (row) row.focus({ preventScroll: true })
+  }
+
+  /** A small dialog outside the list, so it works the same in every view and survives re-renders. */
+  function startRename(key) {
+    var it = itemByKey(key)
+    if (!it) return
+    closeCopyDialog()
+    closeRename()
+    $('av-toast').hidden = true // it would cover the buttons
+    var original = it.originalTitle || it.title
+    var d = el('form', 'av-copydlg av-rename')
+    d.setAttribute('role', 'dialog')
+    d.setAttribute('aria-label', 'Rename item')
+    d.appendChild(el('div', 'av-copydlg-h', it.originalTitle ? 'Original title: ' + original : 'New title, in this list only'))
+    var inp = document.createElement('input')
+    inp.type = 'text'
+    inp.maxLength = 200
+    inp.value = it.title
+    inp.autocomplete = 'off'
+    inp.setAttribute('aria-label', 'New title')
+    d.appendChild(inp)
+    var acts = el('div', 'av-dlg-acts')
+    var btn = function (label, cls, run) {
+      var b = el('button', 'av-btn' + cls, label)
+      b.type = run ? 'button' : 'submit'
+      if (run) b.addEventListener('click', run)
+      acts.appendChild(b)
+    }
+    if (it.originalTitle) btn('Use original', '', function () { closeRename(key); rename(key, '') })
+    btn('Cancel', '', function () { closeRename(key) })
+    btn('Rename', ' av-btn-pri')
+    d.appendChild(acts)
+    d.addEventListener('submit', function (e) {
+      e.preventDefault()
+      var title = inp.value
+      closeRename(key)
+      rename(key, title)
+    })
+    d.addEventListener('keydown', function (e) {
+      // Escape during an IME composition only cancels the composition.
+      if (e.key === 'Escape' && !e.isComposing) { e.preventDefault(); closeRename(key) }
+    })
+    document.body.appendChild(d)
+    renameDlg = d
+    inp.focus()
+    inp.select()
+  }
+
+  /** Shown at once, then confirmed by the worker. An empty title goes back to the original. */
+  function rename(key, title) {
+    var it = itemByKey(key)
+    if (!it || !hasPlugin()) return
+    var original = it.originalTitle || it.title
+    var next = title.trim() || original
+    if (next === it.title) return
+    var show = function (t) {
+      var cur = itemByKey(key)
+      if (!cur) return
+      cur.title = t
+      if (t === original) delete cur.originalTitle
+      else cur.originalTitle = original
+      render()
+    }
+    var before = it.title
+    show(next)
+    api.plugin.request('artifacts.rename', { key: key, title: next === original ? '' : next }).then(load, function (err) {
+      show(before)
+      toast('Could not rename that item: ' + errMsg(err, 'unknown error'))
+    })
   }
 
   // ---- overflow menu ----
@@ -414,12 +552,22 @@
       copy(key)
       return true
     }
-    if ((e.key === 'p' || e.key === 'P') && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      e.preventDefault()
-      pin(key, !(state.data && state.data.pins.indexOf(key) >= 0))
-      return true
+    var run = letterAction(e, key)
+    if (!run) return false
+    e.preventDefault()
+    run()
+    return true
+  }
+
+  /** P, R and H on a row or in its open menu. */
+  function letterAction(e, key) {
+    if (e.ctrlKey || e.metaKey || e.altKey || !state.data) return null
+    switch (String(e.key).toLowerCase()) {
+      case 'p': return function () { pin(key, state.data.pins.indexOf(key) < 0) }
+      case 'r': return function () { startRename(key) }
+      case 'h': return function () { hide(key, !isHidden(key)) }
     }
-    return false
+    return null
   }
 
   function openMenu(key, anchor) {
@@ -435,7 +583,7 @@
     var mh = el('div', 'av-menu-head', head)
     mh.title = it.kind === 'claude' ? it.url : (it.filePath || '')
     m.appendChild(mh)
-    var defs = [
+    var defs = it.missing ? [] : [
       { icon: 'split', label: 'Open beside', kbd: '\u21b5', run: function () { open(key, 'beside') } },
       { icon: 'browser', label: 'Open in new tab', kbd: 'Alt \u21b5', run: function () { open(key, 'tab') } }
     ]
@@ -443,6 +591,9 @@
     defs.push({ icon: 'copy', label: it.kind === 'claude' ? 'Copy link' : 'Copy file path', kbd: 'Ctrl C', run: function () { copy(key) } })
     defs.push('sep')
     defs.push({ icon: 'pin', label: pinned ? 'Unpin' : 'Pin to top', kbd: 'P', run: function () { pin(key, !pinned) } })
+    defs.push({ icon: 'pencil', label: 'Rename\u2026', kbd: 'R', run: function () { startRename(key) } })
+    var hiddenNow = isHidden(key)
+    defs.push({ icon: hiddenNow ? 'eye' : 'eyeoff', label: hiddenNow ? 'Unhide' : 'Hide from list', kbd: 'H', run: function () { hide(key, !hiddenNow) } })
     defs.forEach(function (d) {
       if (d === 'sep') {
         var sp = el('div', 'av-menu-sep')
@@ -482,12 +633,12 @@
     m.style.top = top + 'px'
     m.querySelector('.av-menu-item').focus()
     m.addEventListener('keydown', function (e) {
-      // the shortcut shown next to Pin also works while the menu is open
-      if ((e.key === 'p' || e.key === 'P') && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        e.preventDefault()
-        closeMenu(true)
-        pin(key, !pinned)
-      }
+      // the letters shown in the menu also work while it is open
+      var run = letterAction(e, key)
+      if (!run) return
+      e.preventDefault()
+      closeMenu(true)
+      run()
     })
   }
 
@@ -528,6 +679,7 @@
     select: select,
     menu: openMenu,
     keydown: rowKeydown,
+    hide: hide,
     wantThumb: wantThumb
   }
 
@@ -552,11 +704,24 @@
     })
   }
 
+  /** The filters now on, for M.filterItems; `over` replaces some. The source filter is for scope 'all' only. */
+  function filters(over) {
+    var data = state.data || {}
+    return Object.assign({
+      q: state.q,
+      kind: state.kind,
+      pinsOnly: state.pinsOnly,
+      source: data.scope === 'all' && state.source ? state.source.id : '',
+      hidden: data.hidden,
+      showHidden: state.showHidden
+    }, over)
+  }
+
   function counts() {
     var c = { all: 0, claude: 0, visual: 0 }
     var data = state.data
     if (!data) return c
-    M.filterItems(data.items, { q: state.q, pinsOnly: state.pinsOnly, kind: 'all' }, data.pins).forEach(function (it) {
+    M.filterItems(data.items, filters({ kind: 'all' }), data.pins).forEach(function (it) {
       c.all++
       c[it.kind]++
     })
@@ -578,6 +743,38 @@
     return b
   }
 
+  var sourceSig = ''
+  function renderSourceFilter() {
+    var sel = $('av-source')
+    var data = state.data
+    sel.hidden = state.scope !== 'all' || !data || data.scope !== 'all'
+    if (sel.hidden) return
+    var list = M.sourceCounts(M.filterItems(data.items, { hidden: data.hidden, showHidden: state.showHidden }))
+    var cur = state.source
+    // A saved choice with nothing to show right now stays selectable.
+    if (cur && !list.some(function (s) { return s.id === cur.id })) list.push({ id: cur.id, kind: 'none', name: cur.name, count: 0 })
+    // Rebuilding the options would close an open dropdown: only when they changed.
+    var sig = JSON.stringify([list, cur && cur.id])
+    if (sig === sourceSig) return
+    sourceSig = sig
+    sel.textContent = ''
+    var option = function (parent, value, label) {
+      var o = el('option', null, label)
+      o.value = value
+      parent.appendChild(o)
+    }
+    option(sel, '', 'Made anywhere')
+    ;[['bot', 'Bots'], ['folder', 'Workspaces and folders'], ['none', 'Other']].forEach(function (g) {
+      var of = list.filter(function (s) { return s.kind === g[0] })
+      if (!of.length) return
+      var og = el('optgroup')
+      og.label = g[1]
+      of.forEach(function (s) { option(og, s.id, s.name + ' (' + s.count + ')') })
+      sel.appendChild(og)
+    })
+    sel.value = cur ? cur.id : ''
+  }
+
   function renderHeader() {
     var views = availableViews()
     if (views.indexOf(state.view) < 0) state.view = views[0] || 'list'
@@ -596,7 +793,10 @@
     var ctx = $('av-ctx')
     ctx.textContent = ''
     var c = state.data && state.data.context
-    if (c && (c.repoName || c.worktreeName)) {
+    if (state.scope === 'all') {
+      ctx.appendChild(AV.icon('layers', 'sm'))
+      ctx.appendChild(el('span', null, 'Every Claude chat on this computer'))
+    } else if (c && (c.repoName || c.worktreeName)) {
       ctx.appendChild(AV.icon('branch', 'sm'))
       var s = el('span')
       if (c.repoName) s.appendChild(document.createTextNode(c.repoName + (c.worktreeName ? ' / ' : '')))
@@ -606,8 +806,10 @@
 
     seg($('av-scope'), [
       { id: 'repo', label: 'This repo', count: state.scopeCounts.repo },
-      { id: 'worktree', label: 'This worktree', count: state.scopeCounts.worktree }
+      { id: 'worktree', label: 'This worktree', count: state.scopeCounts.worktree },
+      { id: 'all', label: 'All', count: state.scopeCounts.all, title: 'Every Claude chat on this computer, Bots included' }
     ], state.scope, setScope)
+    renderSourceFilter()
 
     var cnt = counts()
     var k = $('av-kinds')
@@ -643,7 +845,7 @@
     lastFootShown = shownCount
     var f = $('av-foot')
     var d = state.data
-    if (!d || !d.context || !d.context.worktreePath) { f.hidden = true; return }
+    if (!d || !d.context || (d.scope !== 'all' && !d.context.worktreePath)) { f.hidden = true; return }
     f.hidden = false
     var st = M.syncStatus({ indexing: d.indexing || state.refreshing, lastIndexedAt: d.lastIndexedAt, error: state.requestError, now: Date.now() })
     f.classList.toggle('is-busy', st.tone === 'busy')
@@ -651,8 +853,14 @@
     var sync = $('av-foot-sync')
     sync.textContent = st.text
     sync.title = d.lastIndexedAt ? 'Last indexed ' + M.fullTime(d.lastIndexedAt) : ''
-    var total = (d.items || []).length
+    var visible = M.filterItems(d.items, { hidden: d.hidden }).length
+    var nHidden = (d.items || []).length - visible
+    var total = state.showHidden ? nHidden : visible
     $('av-foot-n').textContent = shownCount != null && shownCount !== total ? shownCount + ' of ' + M.plural(total, 'item') : M.plural(total, 'item')
+    var hb = $('av-foot-hidden')
+    hb.hidden = !nHidden || state.showHidden
+    hb.textContent = nHidden + ' hidden'
+    hb.title = 'Show the hidden items'
   }
 
   // ---- main render ----
@@ -705,6 +913,7 @@
   function setScope(id) {
     if (state.scope === id) return
     state.scope = id
+    state.showHidden = false
     state.selectedKey = null
     persist()
     state.loading = !state.data
@@ -714,9 +923,23 @@
 
   var refreshBtn = { label: 'Refresh', icon: 'refresh', run: function () { refresh() } }
 
+  var showAllBtn = { label: 'Show all chats', primary: true, run: function () { setScope('all') } }
+
+  function hiddenNote() {
+    var n = el('div', 'av-hidden-note')
+    n.appendChild(AV.icon('eyeoff', 'sm'))
+    n.appendChild(el('span', null, 'Hidden items'))
+    var b = el('button', 'av-btn', 'Back to the list')
+    b.type = 'button'
+    b.addEventListener('click', function () { setShowHidden(false) })
+    n.appendChild(b)
+    return n
+  }
+
   function clearFilters() {
     state.q = ''
     state.kind = 'all'
+    state.source = null
     state.pinsOnly = false
     $('av-q').value = ''
     persist()
@@ -743,10 +966,12 @@
 
   function doRender() {
     closeMenu(false)
-    renderHeader()
     var data = state.data
+    // Nothing hidden is left in this scope: back to the list.
+    if (data && !M.filterItems(data.items, { hidden: data.hidden, showHidden: true }).length) state.showHidden = false
+    renderHeader()
     var banner = $('av-banner')
-    var message = state.requestError || (data && data.error && data.context && data.context.worktreePath ? data.error : '')
+    var message = state.requestError || (data && data.error && data.context && (data.scope === 'all' || data.context.worktreePath) ? data.error : '')
     banner.textContent = ''
     banner.hidden = !message
     if (message) {
@@ -770,17 +995,21 @@
     var root = $('av-root')
     root.textContent = ''
 
-    var ps = M.panelState({ data: data, settled: settled.has(data), requestError: state.requestError, loading: state.loading, query: state.q, kind: state.kind, pinsOnly: state.pinsOnly })
+    var ps = M.panelState({ data: data, settled: settled.has(data), requestError: state.requestError, loading: state.loading, query: state.q, kind: state.kind, pinsOnly: state.pinsOnly, source: filters().source, showHidden: state.showHidden })
     renderFooter(null)
     if (ps.state === 'skeleton') { root.appendChild(skeleton()); return }
     if (ps.state === 'error') {
       if (!state.requestError) root.appendChild(empty('alert', 'Nothing to show', ps.message, [refreshBtn]))
       return
     }
-    if (ps.state === 'no-workspace') { root.appendChild(empty('branch', 'No workspace', ps.message)); return }
+    if (ps.state === 'no-workspace') { root.appendChild(empty('branch', 'No workspace', ps.message, [showAllBtn])); return }
     if (ps.state === 'empty-index') {
       var ctx = data.context || {}
-      if (state.scope === 'worktree') {
+      if (state.scope === 'all') {
+        root.appendChild(empty('sparkles', 'Nothing generated yet',
+          'claude.ai Artifacts Claude publishes and HTML visuals shown in Orca chats, in any chat on this computer, show up here.',
+          [refreshBtn]))
+      } else if (state.scope === 'worktree') {
         root.appendChild(empty('sparkles', 'Nothing generated in ' + (ctx.worktreeName || 'this worktree') + ' yet',
           'Artifacts and inline visuals Claude creates in this worktree\u2019s chats show up here.',
           [{ label: 'Show the whole repo', primary: true, run: function () { setScope('repo') } }, refreshBtn]))
@@ -791,13 +1020,22 @@
       }
       return
     }
+    if (ps.state === 'all-hidden') {
+      root.appendChild(empty('eyeoff', 'Everything here is hidden', 'You hid every item in this scope. Nothing was deleted.',
+        [{ label: 'Show hidden items', primary: true, run: function () { setShowHidden(true) } }]))
+      renderFooter(0)
+      return
+    }
+    if (state.showHidden) root.appendChild(hiddenNote())
     if (ps.state === 'no-results') {
       root.appendChild(empty('search', 'No matches', 'Nothing fits the current search and filters.', [{ label: 'Clear filters', primary: true, run: clearFilters }]))
       renderFooter(0)
       return
     }
-    var items = M.filterItems(data.items, { q: state.q, kind: state.kind, pinsOnly: state.pinsOnly }, data.pins)
+    var items = M.filterItems(data.items, filters(), data.pins)
     renderFooter(items.length)
+    // Views clear the element they render into.
+    var viewRoot = root.appendChild(el('div'))
     var view = AV.views[state.view]
     var vm = {
       items: items,
@@ -813,13 +1051,14 @@
       groupBy: state.groupBy,
       canOpenExternal: canOpenExternal,
       thumbUrl: thumbUrl,
-      thumbReason: thumbReason
+      thumbReason: thumbReason,
+      showHidden: state.showHidden
     }
     try {
-      view.render(root, vm, actions)
+      view.render(viewRoot, vm, actions)
     } catch (e) {
-      root.textContent = ''
-      root.appendChild(empty('alert', 'View failed', String((e && e.message) || e)))
+      viewRoot.textContent = ''
+      viewRoot.appendChild(empty('alert', 'View failed', String((e && e.message) || e)))
     }
     scroll.scrollTop = top
     if (focusedKey) {
@@ -843,6 +1082,14 @@
   $('av-search-icon').appendChild(AV.icon('search'))
   $('av-q-clear').appendChild(AV.icon('x', 'sm'))
   $('av-refresh').addEventListener('click', refresh)
+  $('av-source').addEventListener('change', function (e) {
+    var o = e.target.selectedOptions[0]
+    state.source = o && o.value ? { id: o.value, name: o.textContent.replace(/ \(\d+\)$/, '') } : null
+    state.selectedKey = null
+    persist()
+    render()
+  })
+  $('av-foot-hidden').addEventListener('click', function () { setShowHidden(true) })
   $('av-groupby').addEventListener('click', function () {
     state.groupBy = state.groupBy === 'session' ? 'date' : 'session'
     persist()
@@ -869,7 +1116,7 @@
     $('av-q').focus()
   })
   document.addEventListener('keydown', function (e) {
-    if (e.key === '/' && !e.ctrlKey && !e.metaKey && document.activeElement !== $('av-q')) {
+    if (e.key === '/' && !e.ctrlKey && !e.metaKey && !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)) {
       e.preventDefault()
       $('av-q').focus()
     }

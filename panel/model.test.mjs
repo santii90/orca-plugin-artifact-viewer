@@ -440,3 +440,63 @@ test('empty repo: skeleton only until the first settled answer per scope + workt
   settled.note({ scope: 'repo', items: [], indexing: false })
   assert.equal(settled.has({ scope: 'repo', context: {} }), false)
 })
+
+const demoBot = { id: 'bot:helper', kind: 'bot', name: 'Demo Bot' }
+const folder = (path, name) => ({ id: 'folder:' + path, kind: 'folder', name })
+
+test('filterItems: hidden items are left out, and are all the hidden view shows', () => {
+  const hidden = [items[0].key, 'claude:not-here']
+  assert.deepEqual(keys(M.filterItems(items, { hidden }, [])), keys(items.slice(1)))
+  assert.deepEqual(keys(M.filterItems(items, { hidden, showHidden: true }, [])), [items[0].key])
+  assert.equal(M.filterItems(items, { hidden, showHidden: true, kind: 'visual' }, []).length, 0)
+})
+
+test('filterItems: search matches the new title, the original one and the source; source filter by id', () => {
+  const list = [
+    { ...items[0], title: 'My name', originalTitle: 'Found name', source: demoBot },
+    { ...items[1], source: folder('/a/app', 'app') },
+    { ...items[2], source: folder('/b/app', 'app') }
+  ]
+  for (const q of ['my name', 'found', 'demo bot']) assert.deepEqual(keys(M.filterItems(list, { q }, [])), [items[0].key], q)
+  assert.deepEqual(keys(M.filterItems(list, { source: 'folder:/b/app' }, [])), [items[2].key])
+  assert.equal(M.filterItems(items, { source: demoBot.id }, []).length, 0)
+  assert.deepEqual(M.sourceCounts([...list, list[2]]).map((s) => [s.id, s.count]), [['bot:helper', 1], ['folder:/b/app', 2], ['folder:/a/app', 1]])
+})
+
+test('panelState: "all" needs no workspace; everything hidden has its own state', () => {
+  const all = { scope: 'all', context: { worktreePath: null, worktrees: [] }, items, pins: [], hidden: [] }
+  assert.equal(M.panelState({ data: all }).state, 'items')
+  assert.equal(M.panelState({ data: { ...all, scope: 'repo' } }).state, 'no-workspace')
+  const none = { ...all, hidden: keys(items) }
+  assert.equal(M.panelState({ data: none }).state, 'all-hidden')
+  assert.equal(M.panelState({ data: none, showHidden: true }).state, 'items')
+  assert.equal(M.panelState({ data: all, source: 'bot:gone' }).state, 'no-results')
+})
+
+test('scopeCounts: the answer\'s own scope and the narrower ones, hidden items left out', () => {
+  const res = { ...fx, hidden: [] }
+  const inWt = M.countInWorktree(items, fx.sessions, fx.context.worktreePath)
+  assert.deepEqual(M.scopeCounts(res), { repo: items.length, worktree: inWt })
+  assert.deepEqual(M.scopeCounts({ ...res, scope: 'worktree' }), { worktree: items.length })
+  const outside = { ...items[0], key: 'claude:out', lastCwd: 'D:\\else', sessionIds: [] }
+  const all = { ...res, scope: 'all', items: [...items, outside] }
+  assert.deepEqual(M.scopeCounts(all), { all: items.length + 1, repo: items.length, worktree: inWt })
+  assert.equal(M.scopeCounts({ ...all, hidden: ['claude:out'] }).all, items.length)
+  assert.deepEqual(M.scopeCounts({ ...all, context: { worktreePath: null, worktrees: [] } }), { all: items.length + 1 })
+})
+
+test('viewSignature and settled: what the new states add', () => {
+  const base = M.viewSignature(fx)
+  const change = (over) => ({ ...fx, items: [{ ...items[0], ...over }, ...items.slice(1)] })
+  for (const r of [{ ...fx, hidden: [items[0].key] }, change({ missing: true }), change({ originalTitle: 'x' }), change({ source: demoBot })]) {
+    assert.notEqual(M.viewSignature(r), base)
+  }
+  const settled = M.createSettled()
+  settled.note({ scope: 'all', context: { worktreePath: '/a' }, indexing: false })
+  assert.equal(settled.has({ scope: 'all', context: { worktreePath: '/b' } }), true)
+  assert.equal(settled.has({ scope: 'repo', context: { worktreePath: '/a' } }), false)
+})
+
+test('thumbNeeded: never for a visual whose file is gone', () => {
+  assert.equal(M.thumbNeeded({ key: 'v', kind: 'visual', missing: true }, undefined, {}), false)
+})

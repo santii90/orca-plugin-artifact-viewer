@@ -72,6 +72,9 @@ html.light .av-cards { --c-c3: #2563eb; --c-c5: #db2777; }
 .av-cards-more { opacity: 0; flex: none; }
 .av-cards-card:hover .av-cards-more, .av-cards-card:focus-within .av-cards-more, .av-cards-card.is-menu .av-cards-more, .av-cards-more:focus-visible { opacity: 1; }
 
+.av-cards-thumb > .av-gone { position: absolute; left: 6px; bottom: 6px; z-index: 1; background: color-mix(in oklab, var(--av-popover) 88%, transparent); }
+.av-cards-mt .av-unhide { margin-top: 6px; }
+
 .av-cards-morewrap { display: flex; justify-content: center; margin: 10px 0 0; }
 
 @media (prefers-reduced-motion: reduce) {

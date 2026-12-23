@@ -210,6 +210,8 @@
           renderFooter(lastFootShown)
           return
         }
+        // A long scan adds items every few seconds: don't close the open menu under the pointer.
+        if (menuEl && res.indexing) return scheduleThumbRender()
       } else {
         state.data = null
         state.requestError = 'Unexpected response from the plugin worker'
@@ -330,6 +332,7 @@
     var input = { key: key, mode: mode === 'tab' ? 'tab' : 'beside' }
     api.plugin.request('artifacts.open', input).then(function (r) {
       if (!r || !r.ok) toast((r && r.reason) || 'Could not open that item')
+      else if (r.openedIn) toast('Opened in ' + r.openedIn)
     }).catch(function (err) { toast('Could not open that item: ' + errMsg(err, 'unknown error')) })
   }
 
@@ -561,7 +564,8 @@
 
   /** P, R and H on a row or in its open menu. */
   function letterAction(e, key) {
-    if (e.ctrlKey || e.metaKey || e.altKey || !state.data) return null
+    // A held key repeats: H would hide one row after another.
+    if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || !state.data) return null
     switch (String(e.key).toLowerCase()) {
       case 'p': return function () { pin(key, state.data.pins.indexOf(key) < 0) }
       case 'r': return function () { startRename(key) }
@@ -856,7 +860,12 @@
     var visible = M.filterItems(d.items, { hidden: d.hidden }).length
     var nHidden = (d.items || []).length - visible
     var total = state.showHidden ? nHidden : visible
-    $('av-foot-n').textContent = shownCount != null && shownCount !== total ? shownCount + ' of ' + M.plural(total, 'item') : M.plural(total, 'item')
+    var filtered = shownCount != null && shownCount !== total
+    var text = filtered ? shownCount + ' of ' + M.plural(total, 'item') : M.plural(total, 'item')
+    if (d.omitted && !state.showHidden) {
+      text = filtered ? shownCount + ' of the newest ' + total + ' (' + (total + d.omitted) + ' in all)' : 'Showing the newest ' + total + ' of ' + (total + d.omitted)
+    }
+    $('av-foot-n').textContent = text
     var hb = $('av-foot-hidden')
     hb.hidden = !nHidden || state.showHidden
     hb.textContent = nHidden + ' hidden'
@@ -1002,7 +1011,7 @@
       if (!state.requestError) root.appendChild(empty('alert', 'Nothing to show', ps.message, [refreshBtn]))
       return
     }
-    if (ps.state === 'no-workspace') { root.appendChild(empty('branch', 'No workspace', ps.message, [showAllBtn])); return }
+    if (ps.state === 'no-workspace') { root.appendChild(empty('branch', ps.title, ps.message, [showAllBtn])); return }
     if (ps.state === 'empty-index') {
       var ctx = data.context || {}
       if (state.scope === 'all') {

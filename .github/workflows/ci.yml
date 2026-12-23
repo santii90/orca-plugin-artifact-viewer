@@ -34,4 +34,4 @@ jobs:
           fi
       - name: Panel tests
         shell: bash
-        run: node --test panel/model.test.mjs panel/views/views.test.mjs
+        run: node --test panel/app.test.mjs panel/model.test.mjs panel/views/views.test.mjs

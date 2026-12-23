@@ -231,3 +231,14 @@ test('createCliRunner unwraps the real envelope for tab create, eval and screens
   assert.deepEqual(extractEvalObject(await runner.run('/bin/orca', evalArgs('p', '1'), 1000)), { path: '/a', r: null })
   assert.equal(extractScreenshotPath(await runner.run('/bin/orca', screenshotArgs('p'), 1000)), 'C:/Temp/orca-browser-screenshots/u.jpg')
 })
+
+test('run: only an error Orca answered with counts as refused', async () => {
+  const refusedOf = async (stdout: string): Promise<boolean> => {
+    const s = stubExec((cb) => cb(null, stdout))
+    const e = await createCliRunner(s.impl, env).run(winExe, [], 1000).catch((x: unknown) => x)
+    return (e as CliError).refused
+  }
+  assert.equal(await refusedOf(JSON.stringify({ ok: false, error: { message: 'no worktree' } })), true)
+  assert.equal(await refusedOf(JSON.stringify({ ok: false })), true)
+  for (const unreadable of ['', 'garbage', JSON.stringify({ hello: 'world' })]) assert.equal(await refusedOf(unreadable), false, unreadable)
+})

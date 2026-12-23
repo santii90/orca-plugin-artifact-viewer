@@ -22,18 +22,19 @@ type ScanResult = { failed?: number; cacheWriteError?: string }
 
 function fakeIndexer() {
   const state = {
-    scans: [] as { roots: string[] | null; finish(changed?: boolean, extra?: ScanResult): void; fail(e: Error): void; signal?: AbortSignal }[],
+    scans: [] as { roots: string[] | null; finish(changed?: boolean, extra?: ScanResult): void; fail(e: Error): void; signal?: AbortSignal; progress?: () => void }[],
     rev: 1,
     cleared: 0,
     items: [item('claude:a', 'https://claude.ai/code/artifact/a'), item('visual:c/x.html', 'file:///C:/x.html')]
   }
   const indexer: IndexerLike = {
     async load() {},
-    scan(roots, signal) {
+    scan(roots, signal, progress) {
       return new Promise((resolve, reject) => {
         state.scans.push({
           roots,
           signal,
+          progress,
           finish: (changed = true, extra = {}) => {
             if (changed) state.rev++
             resolve({ changed, filesRead: 1, ...extra })
@@ -70,6 +71,7 @@ type SetupOpts = {
   chatScratchDir?: string
   /** Text files the worker may read (bot.json). */
   files?: Record<string, string>
+  progressMs?: number
 }
 
 async function setup(opts: SetupOpts = {}) {
@@ -96,7 +98,7 @@ async function setup(opts: SetupOpts = {}) {
       return opts.runCli ? opts.runCli(args) : {}
     },
     killCli: () => void killed++,
-    config: { throttleMs: 20, debounceMs: 30, staleMs: 60_000 },
+    config: { throttleMs: 20, debounceMs: 30, staleMs: 60_000, ...(opts.progressMs === undefined ? {} : { progressMs: opts.progressMs }) },
     pathsEnv,
     thumbsDir: opts.thumbsDir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'worker-thumbs-')),
     thumbIo: opts.thumbIo,
@@ -224,7 +226,7 @@ test('open passes CLI error messages through as reasons', async () => {
   const hint = 'Orca CLI not found. Set its path in the plugin settings ("Orca CLI path").'
   const missing = await setup({ runCli: async () => { throw new CliError('cli_not_found', hint) } })
   assert.deepEqual(await missing.worker.request('artifacts.open', { key: 'claude:a' }), { ok: false, reason: hint })
-  const failed = await setup({ runCli: async () => { throw new CliError('cli_failed', 'worktree not found') } })
+  const failed = await setup({ runCli: async () => { throw new CliError('cli_failed', 'worktree not found', true) } })
   assert.deepEqual(await failed.worker.request('artifacts.open', { key: 'claude:a' }), { ok: false, reason: 'worktree not found' })
   const r3 = await failed.worker.request('artifacts.open', { key: 'claude:zzz' })
   assert.equal(r3.ok, false)
@@ -256,7 +258,8 @@ test('open failure paths never call the CLI', async () => {
 
   // A path of the other platform is never on this machine.
   const foreign = process.platform === 'win32' ? '/Users/u/dev/app' : 'C:/dev/app-remote'
-  const remote = await setup({ ctx: { workspaceId: `r1::${foreign}`, branch: 'main', displayName: 'main', terminals: [] } })
+  const ctx = { workspaceId: `r1::${foreign}`, branch: 'main', displayName: 'main', terminals: [] }
+  const remote = await setup({ ctx, query })
   const r3 = await remote.worker.request('artifacts.open', { key: 'claude:a' })
   assert.equal(r3.ok, false)
   assert.match(r3.reason ?? '', /another computer/)
@@ -265,6 +268,12 @@ test('open failure paths never call the CLI', async () => {
   assert.deepEqual(listed.items, [])
   assert.equal(listed.context.worktreePath, null)
   assert.match(listed.error ?? '', /another computer/)
+
+  // Scope "all" still lists local items then: one made in a folder Orca knows opens in that folder.
+  assert.equal(listed.remote, true)
+  const local = await setup({ ctx })
+  assert.deepEqual(await local.worker.request('artifacts.open', { key: 'claude:a' }), { ok: true, openedIn: 'app' })
+  assert.deepEqual(local.cliCalls.map((c) => c.args[5]), ['path:C:/dev/app'])
 
   const bad = await setup()
   bad.fx.state.items.push(item('claude:evil', 'https://evil.example/artifact/x'), item('claude:js', 'javascript:alert(1)'))
@@ -708,21 +717,27 @@ test('open: the focused worktree first; the folder the item was made in without 
   assert.deepEqual(targets(focused.cliCalls), ['path:C:/dev/app'])
 
   const none = await setup({ ctx: null, query })
-  assert.deepEqual(await none.worker.request('artifacts.open', { key: 'claude:bot' }), { ok: true })
-  assert.deepEqual(await none.worker.request('artifacts.open', { key: 'claude:wt' }), { ok: true })
+  // away from the focused worktree the answer names where the tab is
+  assert.deepEqual(await none.worker.request('artifacts.open', { key: 'claude:bot' }), { ok: true, openedIn: 'helper' })
+  assert.deepEqual(await none.worker.request('artifacts.open', { key: 'claude:wt' }), { ok: true, openedIn: 'feat' })
   assert.deepEqual(targets(none.cliCalls), [`path:${BOT}`, 'path:C:/wt/feat'])
 
   const refused = await setup({ query, runCli: async (args) => {
-    if (args[5] === 'path:C:/dev/app') throw new CliError('cli_failed', 'no window')
+    if (args[5] === 'path:C:/dev/app') throw new CliError('cli_failed', 'no window', true)
     return {}
   } })
-  assert.deepEqual(await refused.worker.request('artifacts.open', { key: 'claude:bot' }), { ok: true })
+  assert.deepEqual(await refused.worker.request('artifacts.open', { key: 'claude:bot' }), { ok: true, openedIn: 'helper' })
   assert.deepEqual(targets(refused.cliCalls), ['path:C:/dev/app', `path:${BOT}`])
 
   // after a timeout the tab may be there already: never open a second one
   const slow = await setup({ query, runCli: async () => { throw new CliError('cli_timeout', 'timed out') } })
   assert.deepEqual(await slow.worker.request('artifacts.open', { key: 'claude:bot' }), { ok: false, reason: 'timed out' })
   assert.equal(slow.cliCalls.length, 1)
+
+  // an unreadable answer says nothing about the tab either
+  const garbled = await setup({ query, runCli: async () => { throw new CliError('cli_failed', 'Orca CLI returned no JSON') } })
+  assert.deepEqual(await garbled.worker.request('artifacts.open', { key: 'claude:bot' }), { ok: false, reason: 'Orca CLI returned no JSON' })
+  assert.equal(garbled.cliCalls.length, 1)
 })
 
 test('a visual whose file is gone is listed but never opened', async () => {
@@ -805,5 +820,34 @@ test('concurrent hides, renames and pins all persist', async () => {
   ])
   const { hidden, titles, pins } = host.data().storage
   assert.deepEqual({ hidden, titles, pins }, { hidden: ['a', 'b'], titles: { a: 'A', b: 'B' }, pins: ['a'] })
+  await worker.deactivate()
+})
+
+test('a list too big for a panel answer is cut to under 1 MiB; a pinned old item stays', async () => {
+  const items = Array.from({ length: 4000 }, (_, i) => ({ ...item(`claude:${i}`, `https://claude.ai/artifact/${i}`), description: 'd'.repeat(300) }))
+  const { worker } = await setup({ query: () => ({ items, sessions: {} }) })
+  await worker.request('artifacts.pin', { key: 'claude:3999', pinned: true })
+  const res = await worker.request('artifacts.list', { scope: 'repo' })
+  assert.ok(Buffer.byteLength(JSON.stringify(res)) < 1024 * 1024)
+  assert.equal(res.items[0].key, 'claude:0')
+  assert.equal(res.items[res.items.length - 1].key, 'claude:3999')
+  assert.equal(res.omitted, 4000 - res.items.length)
+  await worker.deactivate()
+})
+
+test('a long scan tells the panel about new items now and then, never once per file', async () => {
+  const { fx, worker } = await setup({ progressMs: 100 })
+  await worker.request('artifacts.list', { scope: 'all' })
+  const scan = fx.state.scans[0]
+  const before = worker.posts.length
+  for (let i = 0; i < 50; i++) scan.progress!()
+  await sleep(40) // negative assertion: not before the interval
+  assert.equal(worker.posts.length, before)
+  await sleep(80)
+  for (let i = 0; i < 50; i++) scan.progress!()
+  await waitFor(() => worker.posts.length > before)
+  await sleep(40) // negative assertion: one post for the whole burst
+  assert.equal(worker.posts.length, before + 1)
+  assert.equal(lastIndexing(worker.posts), true)
   await worker.deactivate()
 })

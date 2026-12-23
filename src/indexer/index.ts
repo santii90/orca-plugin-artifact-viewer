@@ -55,9 +55,9 @@ export class Indexer {
   }
 
   /** `roots` null = every project folder (scope "all"). */
-  scan(roots: string[] | null, signal?: AbortSignal): Promise<ScanResult> {
+  scan(roots: string[] | null, signal?: AbortSignal, onProgress?: () => void): Promise<ScanResult> {
     // Serialize scans: they mutate shared state.
-    const run = this.chain.then(() => this.doScan(roots, signal))
+    const run = this.chain.then(() => this.doScan(roots, signal, onProgress))
     this.chain = run.catch(() => {})
     return run
   }
@@ -100,7 +100,7 @@ export class Indexer {
     return this.opts.projectsDirs.some((d) => isInsideRoot(p, d))
   }
 
-  private async doScan(roots: string[] | null, signal?: AbortSignal): Promise<ScanResult> {
+  private async doScan(roots: string[] | null, signal?: AbortSignal, onProgress?: () => void): Promise<ScanResult> {
     let changed = false
     let filesRead = 0
     let failed = 0
@@ -138,7 +138,10 @@ export class Indexer {
         const r = await scanFile(f, this.data.files[f], { signal, log: this.opts.log })
         this.data.files[f] = r.state
         if (r.read) filesRead++
-        if (r.changed) changed = true
+        if (r.changed) {
+          changed = true
+          onProgress?.()
+        }
         if (r.aborted) {
           aborted = true
           break

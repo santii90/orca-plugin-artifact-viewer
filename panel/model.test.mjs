@@ -500,3 +500,15 @@ test('viewSignature and settled: what the new states add', () => {
 test('thumbNeeded: never for a visual whose file is gone', () => {
   assert.equal(M.thumbNeeded({ key: 'v', kind: 'visual', missing: true }, undefined, {}), false)
 })
+
+test('panelState: a workspace on another computer has its own title', () => {
+  const res = { scope: 'repo', context: { worktreePath: null }, items: [], error: 'on another computer' }
+  assert.equal(M.panelState({ data: res }).title, 'No workspace')
+  assert.equal(M.panelState({ data: { ...res, remote: true } }).title, 'Workspace on another computer')
+})
+
+test('an answer with older items left out: counts include them, narrower scopes are not guessed', () => {
+  const res = { ...fx, scope: 'all', hidden: [], omitted: 10 }
+  assert.deepEqual(M.scopeCounts(res), { all: items.length + 10 })
+  assert.notEqual(M.viewSignature(res, true), M.viewSignature({ ...res, omitted: 11 }, true))
+})

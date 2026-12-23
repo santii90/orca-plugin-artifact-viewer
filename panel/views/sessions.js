@@ -47,6 +47,8 @@
       }
     })
     var selected = vm.selectedKey === item.key
+    // The worker sends the newest versions only, and this chat's full count when it left some out.
+    var cut = (item.sessionVersions || {})[group.sessionId]
     var row = {
       key: item.key,
       kind: item.kind,
@@ -62,6 +64,8 @@
       versionCount: Math.max(item.publishCount || 0, (item.versions || []).length),
       selected: selected,
       dots: dots,
+      updates: cut ? cut.count : dots.length,
+      firstAction: cut ? cut.action : dots.length ? dots[0].action : '',
       history: null
     }
     if (selected) {
@@ -180,7 +184,7 @@
       vr.appendChild(tm)
       t.appendChild(vr)
     })
-    var rest = row.history.length - TRAIL_MAX
+    var rest = row.versionCount - Math.min(row.history.length, TRAIL_MAX)
     if (rest > 0) t.appendChild(el('div', 'av-sessions-vr is-more', '+ ' + plural(rest, 'earlier version')))
     return t
   }
@@ -209,10 +213,12 @@
       sub.appendChild(t)
     } else {
       if (row.version) sub.appendChild(el('span', 'av-sessions-vb', row.version))
-      var n = row.dots.length
-      var what = n > 1 ? plural(n, 'update') + ' · ' : n === 1 && row.dots[0].action === 'create' ? 'Created · ' : n === 1 ? 'Updated · ' : ''
+      var n = row.updates
+      var what = n > 1 ? plural(n, 'update') + ' · ' : n === 1 && row.firstAction === 'create' ? 'Created · ' : n === 1 ? 'Updated · ' : ''
       var u = el('span', null, what)
-      if (n) u.title = row.dots.map(function (d) { return d.label }).join('\n')
+      var labels = row.dots.map(function (d) { return d.label })
+      if (n > labels.length) labels.unshift('+ ' + plural(n - labels.length, 'earlier version'))
+      if (n) u.title = labels.join('\n')
       u.appendChild(t)
       sub.appendChild(u)
     }

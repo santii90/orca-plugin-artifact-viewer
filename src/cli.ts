@@ -18,9 +18,12 @@ export function defaultFinderEnv(): CliFinderEnv {
 
 export class CliError extends Error {
   code: 'cli_not_found' | 'cli_failed' | 'cli_timeout' | 'cli_invalid' | 'invalid_args'
-  constructor(code: CliError['code'], message: string) {
+  /** True when Orca answered with an error: the command did not happen. */
+  refused: boolean
+  constructor(code: CliError['code'], message: string, refused = false) {
     super(message)
     this.code = code
+    this.refused = refused
   }
 }
 
@@ -166,15 +169,15 @@ export function createCliRunner(
             if (!parsed && err && (err.killed || err.signal)) {
               return reject(new CliError('cli_timeout', `Orca CLI timed out after ${Math.round(timeoutMs / 1000)}s`))
             }
-            const fail = (message: string, full?: string): void => {
+            const fail = (message: string, full?: string, refused = false): void => {
               log(`cli failed: ${full ?? message}`)
-              reject(new CliError('cli_failed', message))
+              reject(new CliError('cli_failed', message, refused))
             }
             if (parsed) {
               const apiError = parsed.error
               const message = typeof apiError === 'string' ? apiError : apiError?.message
-              if (message) return fail(message)
-              if (parsed.ok === false) return fail('Orca CLI reported a failure without a message')
+              if (message) return fail(message, undefined, true)
+              if (parsed.ok === false) return fail('Orca CLI reported a failure without a message', undefined, true)
               return fail('Orca CLI returned an unexpected JSON shape', `unexpected JSON shape: ${String(stdout).slice(0, 500)}`)
             }
             const errText = String(stderr ?? '')

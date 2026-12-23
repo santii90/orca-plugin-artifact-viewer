@@ -1,7 +1,8 @@
 name: ci
 
 # Checks that run without Orca. The worker/indexer suites need `orca plugin test`
-# (Orca's runtime and `orca/testing`), so they run locally via scripts/release-check.mjs.
+# (Orca's runtime and `orca/testing`), so they run locally via scripts/release-check.mjs. The remote
+# reader's suites also run here through a small shim: its sh script must work with macOS/BSD tools.
 on:
   push:
     branches: [main]
@@ -35,3 +36,17 @@ jobs:
       - name: Panel tests
         shell: bash
         run: node --test panel/model.test.mjs panel/views/views.test.mjs
+
+  remote-script:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Remote reader tests (local sh, no SSH)
+        run: node --import ./scripts/orca-testing-shim.mjs --test src/remote/*.test.ts

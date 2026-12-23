@@ -2,10 +2,10 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { Item, SessionRef } from '../types.ts'
-import { dirMatchesAnyRoot, isInsideAnyRoot, isInsideRoot, normalizePath } from './encode.ts'
+import { dirMatchesAnyRoot, isInsideRoot, normalizePath } from './encode.ts'
 import { emptyCache, readCache, removeCache, writeCacheAtomic } from './cache.ts'
 import type { CacheData } from './cache.ts'
-import { mergeItems, mergeSessions } from './merge.ts'
+import { queryFiles } from './merge.ts'
 import { scanFile } from './scan.ts'
 import type { FileState } from './parse.ts'
 
@@ -169,19 +169,7 @@ export class Indexer {
   query(roots: string[]): { items: Item[]; sessions: Record<string, SessionRef> } {
     const files: Record<string, FileState> = {}
     for (const [p, st] of Object.entries(this.data.files)) if (this.underProjects(p)) files[p] = st
-    const merged = mergeItems(files)
-    const allSessions = mergeSessions(files)
-    const items: Item[] = []
-    const sessions: Record<string, SessionRef> = {}
-    for (const m of merged) {
-      if (!m.cwds.some((c) => isInsideAnyRoot(c, roots))) continue
-      items.push(m.item)
-      for (const sid of m.item.sessionIds) {
-        const s = allSessions[sid]
-        if (s) sessions[sid] = s
-      }
-    }
-    return { items, sessions }
+    return queryFiles(files, roots)
   }
 
   async clear(): Promise<void> {

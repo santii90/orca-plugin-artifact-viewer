@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { MAX_VERSIONS } from '../types.ts'
 import type { Item, ItemVersion, SessionRef } from '../types.ts'
+import { isInsideAnyRoot } from './encode.ts'
 import type { ClaudeEvent, FileState, TitleHint, VisualEvent } from './parse.ts'
 
 export type MergedItem = { item: Item; cwds: string[] }
@@ -132,4 +133,25 @@ export function mergeItems(
   }
   out.sort((a, b) => b.item.updatedAt - a.item.updatedAt)
   return out
+}
+
+/** Items published from inside `roots`, with the sessions they refer to. */
+export function queryFiles(
+  files: Record<string, FileState>,
+  roots: string[],
+  fileExists?: (p: string) => boolean
+): { items: Item[]; sessions: Record<string, SessionRef> } {
+  const merged = mergeItems(files, fileExists)
+  const allSessions = mergeSessions(files)
+  const items: Item[] = []
+  const sessions: Record<string, SessionRef> = {}
+  for (const m of merged) {
+    if (!m.cwds.some((c) => isInsideAnyRoot(c, roots))) continue
+    items.push(m.item)
+    for (const sid of m.item.sessionIds) {
+      const s = allSessions[sid]
+      if (s) sessions[sid] = s
+    }
+  }
+  return { items, sessions }
 }
